@@ -7,12 +7,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
 	message(FATAL_ERROR "In-tree builds are not supported. Run CMake from a separate directory: cmake -B build")
 endif()
 
-# Regenerate CMakeLists.txt automatically in the root project
 set(CMKR_ROOT_PROJECT OFF)
 if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
 	set(CMKR_ROOT_PROJECT ON)
 
-	# Bootstrap cmkr
+	# Bootstrap cmkr and automatically regenerate CMakeLists.txt
 	include(cmkr.cmake OPTIONAL RESULT_VARIABLE CMKR_INCLUDE_RESULT)
 	if(CMKR_INCLUDE_RESULT)
 		cmkr()
@@ -20,10 +19,8 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
 
 	# Enable folder support
 	set_property(GLOBAL PROPERTY USE_FOLDERS ON)
-endif()
 
-# Create a configure-time dependency on cmake.toml to improve IDE support
-if(CMKR_ROOT_PROJECT)
+	# Create a configure-time dependency on cmake.toml to improve IDE support
 	configure_file(cmake.toml cmake.toml COPYONLY)
 endif()
 
@@ -72,9 +69,13 @@ endif()
 
 include(FetchContent)
 
+# Fix warnings about DOWNLOAD_EXTRACT_TIMESTAMP
+if(POLICY CMP0135)
+	cmake_policy(SET CMP0135 NEW)
+endif()
 if(UESDK_FETCH_BDDISASM OR UESDK_STANDALONE_BUILD) # fetch-bddisasm
 	message(STATUS "Fetching bddisasm (v1.37.0)...")
-	FetchContent_Declare(bddisasm
+	FetchContent_Declare(bddisasm SYSTEM
 		GIT_REPOSITORY
 			"https://github.com/bitdefender/bddisasm"
 		GIT_TAG
@@ -87,7 +88,7 @@ if(UESDK_FETCH_BDDISASM OR UESDK_STANDALONE_BUILD) # fetch-bddisasm
 endif()
 if(UESDK_FETCH_SPDLOG OR UESDK_STANDALONE_BUILD) # fetch-spdlog
 	message(STATUS "Fetching spdlog (v1.12.0)...")
-	FetchContent_Declare(spdlog
+	FetchContent_Declare(spdlog SYSTEM
 		GIT_REPOSITORY
 			"https://github.com/gabime/spdlog"
 		GIT_TAG
@@ -100,7 +101,7 @@ if(UESDK_FETCH_SPDLOG OR UESDK_STANDALONE_BUILD) # fetch-spdlog
 endif()
 if(UESDK_FETCH_KANANLIB OR UESDK_STANDALONE_BUILD) # fetch-kananlib
 	message(STATUS "Fetching kananlib (ba66ffaeecfd201ac66310ddf0a4a98140f1441f)...")
-	FetchContent_Declare(kananlib
+	FetchContent_Declare(kananlib SYSTEM
 		GIT_REPOSITORY
 			"https://github.com/cursey/kananlib"
 		GIT_TAG
@@ -111,7 +112,7 @@ if(UESDK_FETCH_KANANLIB OR UESDK_STANDALONE_BUILD) # fetch-kananlib
 endif()
 if(UESDK_FETCH_JSON OR UESDK_STANDALONE_BUILD) # fetch-json
 	message(STATUS "Fetching json (bc889afb4c5bf1c0d8ee29ef35eaaf4c8bef8a5d)...")
-	FetchContent_Declare(json
+	FetchContent_Declare(json SYSTEM
 		GIT_REPOSITORY
 			"https://github.com/nlohmann/json"
 		GIT_TAG
@@ -125,7 +126,7 @@ if(UESDK_FETCH_TRACY OR UESDK_STANDALONE_BUILD) # fetch-tracy
 	set(TRACY_ENABLE OFF CACHE BOOL "" FORCE)
 
 	message(STATUS "Fetching tracy (897aec5b062664d2485f4f9a213715d2e527e0ca)...")
-	FetchContent_Declare(tracy
+	FetchContent_Declare(tracy SYSTEM
 		GIT_REPOSITORY
 			"https://github.com/wolfpld/tracy"
 		GIT_TAG
@@ -136,7 +137,7 @@ if(UESDK_FETCH_TRACY OR UESDK_STANDALONE_BUILD) # fetch-tracy
 endif()
 if(UESDK_FETCH_GLM OR UESDK_STANDALONE_BUILD) # fetch-glm
 	message(STATUS "Fetching glm (cc98465e3508535ba8c7f6208df934c156a018dc)...")
-	FetchContent_Declare(glm
+	FetchContent_Declare(glm SYSTEM
 		GIT_REPOSITORY
 			"https://github.com/g-truc/glm"
 		GIT_TAG
@@ -145,11 +146,8 @@ if(UESDK_FETCH_GLM OR UESDK_STANDALONE_BUILD) # fetch-glm
 	FetchContent_MakeAvailable(glm)
 
 endif()
-# Target uesdk
-set(CMKR_TARGET uesdk)
-set(uesdk_SOURCES "")
-
-list(APPEND uesdk_SOURCES
+# Target: uesdk
+set(uesdk_SOURCES
 	"src/sdk/AActor.cpp"
 	"src/sdk/APawn.cpp"
 	"src/sdk/APlayerCameraManager.cpp"
@@ -186,6 +184,7 @@ list(APPEND uesdk_SOURCES
 	"src/sdk/UGameEngine.cpp"
 	"src/sdk/UGameViewportClient.cpp"
 	"src/sdk/UGameplayStatics.cpp"
+	"src/sdk/UMotionControllerComponent.cpp"
 	"src/sdk/UObject.cpp"
 	"src/sdk/UObjectArray.cpp"
 	"src/sdk/UObjectBase.cpp"
@@ -233,6 +232,7 @@ list(APPEND uesdk_SOURCES
 	"src/sdk/UGameEngine.hpp"
 	"src/sdk/UGameViewportClient.hpp"
 	"src/sdk/UGameplayStatics.hpp"
+	"src/sdk/UMotionControllerComponent.hpp"
 	"src/sdk/UObject.hpp"
 	"src/sdk/UObjectArray.hpp"
 	"src/sdk/UObjectBase.hpp"
@@ -246,19 +246,12 @@ list(APPEND uesdk_SOURCES
 	"src/sdk/threading/RenderThreadWorker.hpp"
 	"src/sdk/threading/ThreadWorker.hpp"
 	"src/sdk/vtables/IXRTrackingSystemVTables.hpp"
-)
-
-list(APPEND uesdk_SOURCES
 	cmake.toml
 )
 
-set(CMKR_SOURCES ${uesdk_SOURCES})
 add_library(uesdk STATIC)
 
-if(uesdk_SOURCES)
-	target_sources(uesdk PRIVATE ${uesdk_SOURCES})
-endif()
-
+target_sources(uesdk PRIVATE ${uesdk_SOURCES})
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${uesdk_SOURCES})
 
 target_compile_features(uesdk PUBLIC
@@ -298,7 +291,3 @@ set_target_properties(uesdk PROPERTIES
 	ARCHIVE_OUTPUT_DIRECTORY_RELWITHDEBINFO
 		"${CMAKE_BINARY_DIR}/lib/${CMKR_TARGET}"
 )
-
-unset(CMKR_TARGET)
-unset(CMKR_SOURCES)
-
