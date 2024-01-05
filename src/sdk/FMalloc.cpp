@@ -132,6 +132,7 @@ FMalloc* FMalloc::get() {
                     L"binnedmalloc3",
                     L"mimalloc",
                     L"stompmalloc",
+                    L"Binned3",
                 };
 
                 for (const auto& name : allocator_names) {
