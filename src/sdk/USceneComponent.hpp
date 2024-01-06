@@ -30,6 +30,8 @@ public:
     void detach_from_parent(bool maintain_world_position = true, bool call_modify = true);
 
     USceneComponent* get_attach_parent();
+
+    sdk::TArray<sdk::FName> get_all_socket_names();
 };
 
 class UPrimitiveComponent : public USceneComponent {

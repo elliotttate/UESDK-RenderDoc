@@ -414,4 +414,22 @@ USceneComponent* USceneComponent::get_attach_parent() {
 
     return *data;
 }
+
+sdk::TArray<sdk::FName> USceneComponent::get_all_socket_names() {
+    static const auto func1 = static_class()->find_function(L"GetAllSocketNames");
+    static const auto func2 = static_class()->find_function(L"K2_GetAllSocketNames");
+
+    const auto func = func1 != nullptr ? func1 : func2;
+    if (func == nullptr) {
+        return {};
+    }
+    
+    struct {
+        sdk::TArray<sdk::FName> result{};
+    } params{};
+
+    this->process_event(func, &params);
+
+    return std::move(params.result);
+}
 }
