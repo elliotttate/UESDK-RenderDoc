@@ -268,6 +268,52 @@ void UObjectBase::update_offsets_post_uobjectarray() {
             const auto disp = utility::resolve_displacement(ctx.addr);
 
             if (disp && *disp != (uintptr_t)uobject_vtable) {
+                SPDLOG_INFO("[UObjectBase] Found displacement at 0x{:X}", ctx.addr);
+                try {
+                    const auto disp_value = *(uintptr_t*)*disp;
+                    if (disp_value == (uintptr_t)uobject_destructor) {
+                        // This is an actual problem, this might mean this is an inlined destructor.
+                        // However the vtable value from the disp will work still, since this is still (hopefully) the UObjectBase vtable.
+                        s_vtable = *disp;
+                        SPDLOG_ERROR("[UObjectBase] Found destructor at 0x{:X}, but it's the wrong one", ctx.branch_start);
+                        SPDLOG_INFO("[UObjectBase] Attempting to fallback to first call we find");
+
+                        // We can try just returning the first call we find as the "destructor". This should work for most cases.
+                        const auto call_instr = utility::find_mnemonic_in_path(ctx.addr, 100, "CALL", false);
+
+                        if (!call_instr) {
+                            SPDLOG_ERROR("[UObjectBase] Failed to find proper destructor, falling back to branch start");
+                            s_destructor = ctx.branch_start;
+                            return utility::ExhaustionResult::BREAK;
+                        }
+
+                        uintptr_t call_ip{};
+                        
+                        // Check where the call lands. We do it like this because it could be indirect because of modular builds or compiler optimizations.
+                        // And exhaustive_decode automatically handles both cases (indirect and direct (far and near)))
+                        utility::exhaustive_decode((uint8_t*)call_instr->addr, 1, [&](utility::ExhaustionContext& ctx2) -> utility::ExhaustionResult {
+                            if (ctx2.branch_start != call_instr->addr) {
+                                call_ip = ctx2.addr;
+                                return utility::ExhaustionResult::BREAK;
+                            }
+
+                            return utility::ExhaustionResult::CONTINUE;
+                        });
+
+                        if (call_ip == 0) {
+                            SPDLOG_ERROR("[UObjectBase] Failed to find proper destructor, falling back to branch start");
+                            s_destructor = ctx.branch_start;
+                            return utility::ExhaustionResult::BREAK;
+                        }
+
+                        s_destructor = call_ip;
+
+                        return utility::ExhaustionResult::BREAK;
+                    }
+                } catch(...) {
+                    SPDLOG_ERROR("[UObjectBase] Failed to read displacement value at 0x{:X}", ctx.addr);
+                }
+
                 s_destructor = ctx.branch_start;
                 s_vtable = *disp;
                 return utility::ExhaustionResult::BREAK;
@@ -369,7 +415,8 @@ void UObjectBase::update_offsets_post_uobjectarray() {
                 for (auto i = 0; i < ctx.instrux.OperandsCount; ++i) {
                     const auto& op = ctx.instrux.Operands[i];
 
-                    if (op.Type == ND_OP_IMM && op.Info.Immediate.Imm & 0xFFFFFFFF == 0xFFFFFFFF) {
+                    if (op.Type == ND_OP_IMM && (op.Info.Immediate.Imm & 0xFFFFFFFF) == 0xFFFFFFFF) {
+                        SPDLOG_INFO("[UObjectBase] Found 0xFFFFFFFF reference at 0x{:X}", ctx.addr);
                         correct_ref = ref + 4;
                         return utility::ExhaustionResult::BREAK;
                     }

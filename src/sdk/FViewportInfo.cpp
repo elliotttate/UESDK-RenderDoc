@@ -52,7 +52,7 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
             }
 
             const auto rel = first_func - (uintptr_t)*module;
-            SPDLOG_INFO("  About to emulate 0x{:x}", rel);
+            SPDLOG_INFO("  About to emulate 0x{:x} (0x{:x})", rel, first_func);
             
             utility::ShemuContext emu{*module};
 
