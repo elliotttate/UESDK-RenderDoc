@@ -308,7 +308,7 @@ void UObjectBase::update_offsets_post_uobjectarray() {
 
                         s_destructor = call_ip;
 
-                        return utility::ExhaustionResult::CONTINUE;
+                        return utility::ExhaustionResult::BREAK;
                     }
                 } catch(...) {
                     SPDLOG_ERROR("[UObjectBase] Failed to read displacement value at 0x{:X}", ctx.addr);
