@@ -415,7 +415,8 @@ void UObjectBase::update_offsets_post_uobjectarray() {
                 for (auto i = 0; i < ctx.instrux.OperandsCount; ++i) {
                     const auto& op = ctx.instrux.Operands[i];
 
-                    if (op.Type == ND_OP_IMM && op.Info.Immediate.Imm & 0xFFFFFFFF == 0xFFFFFFFF) {
+                    if (op.Type == ND_OP_IMM && (op.Info.Immediate.Imm & 0xFFFFFFFF) == 0xFFFFFFFF) {
+                        SPDLOG_INFO("[UObjectBase] Found 0xFFFFFFFF reference at 0x{:X}", ctx.addr);
                         correct_ref = ref + 4;
                         return utility::ExhaustionResult::BREAK;
                     }
