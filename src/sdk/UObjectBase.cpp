@@ -414,8 +414,9 @@ void UObjectBase::update_offsets_post_uobjectarray() {
             if (std::string_view{ctx.instrux.Mnemonic}.starts_with("MOV") || std::string_view{ctx.instrux.Mnemonic}.starts_with("OR")) {
                 for (auto i = 0; i < ctx.instrux.OperandsCount; ++i) {
                     const auto& op = ctx.instrux.Operands[i];
+                    const size_t all_op_bits = op.Size < sizeof(void*) ? ((static_cast<size_t>(1) << op.Size * sizeof(void*)) - 1) : 0xFFFFFFFFFFFFFFFF;
 
-                    if (op.Type == ND_OP_IMM && (op.Info.Immediate.Imm & 0xFFFFFFFF) == 0xFFFFFFFF) {
+                    if (op.Type == ND_OP_IMM && (op.Info.Immediate.Imm & all_op_bits) == all_op_bits) {
                         SPDLOG_INFO("[UObjectBase] Found 0xFFFFFFFF reference at 0x{:X}", ctx.addr);
                         correct_ref = ref + 4;
                         return utility::ExhaustionResult::BREAK;
@@ -425,6 +426,47 @@ void UObjectBase::update_offsets_post_uobjectarray() {
 
             return utility::ExhaustionResult::CONTINUE;
         });
+
+        if (!correct_ref) {
+            // ok... try again, but this time disassemble backwards...
+            SPDLOG_WARN("[UObjectBase] Failed to find 0xFFFFFFFF reference, trying again by disassembling backwards");
+            auto disasm_behind = utility::get_disassembly_behind(ref + 4);
+
+            if (disasm_behind.empty()) {
+                SPDLOG_ERROR("[UObjectBase] could not disassemble backwards, continuing...");
+                continue;
+            }
+
+            // Reverse the vector
+            std::reverse(disasm_behind.begin(), disasm_behind.end());
+
+            uint32_t count = 0;
+
+            for (auto& ctx : disasm_behind) {
+                // Don't go too far backwards...
+                if (count++ >= 5) {
+                    SPDLOG_WARN("[UObjectBase] Stopping because we've disassembled too much");
+                    break;
+                }
+
+                if (std::string_view{ctx.instrux.Mnemonic}.starts_with("MOV") || std::string_view{ctx.instrux.Mnemonic}.starts_with("OR")) {
+                    for (auto i = 0; i < ctx.instrux.OperandsCount; ++i) {
+                        const auto& op = ctx.instrux.Operands[i];
+                        const size_t all_op_bits = op.Size < sizeof(void*) ? ((static_cast<size_t>(1) << op.Size * sizeof(void*)) - 1) : 0xFFFFFFFFFFFFFFFF;
+
+                        if (op.Type == ND_OP_IMM && (op.Info.Immediate.Imm & all_op_bits) == all_op_bits) {
+                            SPDLOG_INFO("[UObjectBase] Found 0xFFFFFFFF reference at 0x{:X}", ctx.addr);
+                            correct_ref = ref + 4;
+                            break;
+                        }
+                    }
+                }
+
+                if (correct_ref) {
+                    break;
+                }
+            }
+        }
 
         if (correct_ref) {
             break;
