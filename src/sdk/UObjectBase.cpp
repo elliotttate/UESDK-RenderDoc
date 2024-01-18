@@ -414,10 +414,13 @@ void UObjectBase::update_offsets_post_uobjectarray() {
             if (std::string_view{ctx.instrux.Mnemonic}.starts_with("MOV") || std::string_view{ctx.instrux.Mnemonic}.starts_with("OR")) {
                 for (auto i = 0; i < ctx.instrux.OperandsCount; ++i) {
                     const auto& op = ctx.instrux.Operands[i];
-                    const size_t all_op_bits = op.Size < sizeof(void*) ? ((static_cast<size_t>(1) << op.Size * sizeof(void*)) - 1) : 0xFFFFFFFFFFFFFFFF;
 
-                    if (op.Type == ND_OP_IMM && (op.Info.Immediate.Imm & all_op_bits) == all_op_bits) {
-                        SPDLOG_INFO("[UObjectBase] Found 0xFFFFFFFF reference at 0x{:X}", ctx.addr);
+                    // We are removing the topmost bit because some optimizations will remove it.
+                    const size_t topmost_bit = op.Size < sizeof(void*) ? (1 << (op.Size * 8 - 1)) : 0x8000000000000000;
+                    const size_t all_op_bits = (op.Size < sizeof(void*) ? ((static_cast<size_t>(1) << op.Size * 8) - 1) : 0xFFFFFFFFFFFFFFFF) & ~topmost_bit;
+
+                    if (op.Type == ND_OP_IMM && (op.Info.Immediate.Imm & all_op_bits) == all_op_bits && all_op_bits != 0) {
+                        SPDLOG_INFO("[UObjectBase] Found {:x} reference at 0x{:X}", all_op_bits, ctx.addr);
                         correct_ref = ref + 4;
                         return utility::ExhaustionResult::BREAK;
                     }
@@ -452,10 +455,11 @@ void UObjectBase::update_offsets_post_uobjectarray() {
                 if (std::string_view{ctx.instrux.Mnemonic}.starts_with("MOV") || std::string_view{ctx.instrux.Mnemonic}.starts_with("OR")) {
                     for (auto i = 0; i < ctx.instrux.OperandsCount; ++i) {
                         const auto& op = ctx.instrux.Operands[i];
-                        const size_t all_op_bits = op.Size < sizeof(void*) ? ((static_cast<size_t>(1) << op.Size * sizeof(void*)) - 1) : 0xFFFFFFFFFFFFFFFF;
+                        const size_t topmost_bit = op.Size < sizeof(void*) ? (1 << (op.Size * 8 - 1)) : 0x8000000000000000;
+                        const size_t all_op_bits = (op.Size < sizeof(void*) ? ((static_cast<size_t>(1) << op.Size * 8) - 1) : 0xFFFFFFFFFFFFFFFF) & ~topmost_bit;
 
-                        if (op.Type == ND_OP_IMM && (op.Info.Immediate.Imm & all_op_bits) == all_op_bits) {
-                            SPDLOG_INFO("[UObjectBase] Found 0xFFFFFFFF reference at 0x{:X}", ctx.addr);
+                        if (op.Type == ND_OP_IMM && (op.Info.Immediate.Imm & all_op_bits) == all_op_bits && all_op_bits != 0) {
+                            SPDLOG_INFO("[UObjectBase] Found {:x} reference at 0x{:X}", all_op_bits, ctx.addr);
                             correct_ref = ref + 4;
                             break;
                         }
@@ -473,6 +477,14 @@ void UObjectBase::update_offsets_post_uobjectarray() {
         }
 
         SPDLOG_INFO("Skipping reference at 0x{:X} because it doesn't reference 0xFFFFFFFF", ref);
+    }
+
+    // If all failed, just fall back to the singular reference.
+    // Worst case scenario, the user crashes, but at least we tried.
+    // We can solve the crash issues as they come.
+    if (!correct_ref && vtable_references.size() == 1) {
+        SPDLOG_ERROR("[UObjectBase] Failed to find AddObject definitively, falling back to the only reference we found");
+        correct_ref = vtable_references[0] + 4;
     }
 
     if (!correct_ref) {
