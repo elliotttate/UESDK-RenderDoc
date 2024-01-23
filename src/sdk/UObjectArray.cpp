@@ -16,6 +16,7 @@
 #include "UObject.hpp"
 #include "UClass.hpp"
 #include "UProperty.hpp"
+#include "UFunction.hpp"
 #include "FName.hpp"
 #include "FField.hpp"
 #include "FStructProperty.hpp"
@@ -420,6 +421,7 @@ FUObjectArray* FUObjectArray::get() try {
         sdk::FArrayProperty::update_offsets();
         sdk::FEnumProperty::update_offsets();
         sdk::FProperty::update_offsets();
+        sdk::UFunction::update_offsets();
         //sdk::UObjectHashTables::get();
 
 #ifdef TESTING_GUOBJECTARRAY
