@@ -137,7 +137,7 @@ void UEngine::exec(UWorld* world, std::wstring_view command, void* output_device
                 continue;
             }
 
-            for (auto i = 1; i < 50; ++i) {
+            for (auto i = 0; i < 50; ++i) {
                 const auto fn = engine_vtable[i];
 
                 if ((void*)fn == nullptr || IsBadReadPtr((void*)fn, sizeof(void*))) {
@@ -145,7 +145,7 @@ void UEngine::exec(UWorld* world, std::wstring_view command, void* output_device
                 }
 
                 if (utility::find_string_reference_in_path(fn, L"FLUSHLOG")) {
-                    SPDLOG_INFO("[UEngine] Found UEngine::Exec at index {}", i);
+                    SPDLOG_INFO("[UEngine] Found UEngine::Exec at index {} offset {:x}", i, exec_interface_offset);
                     return i;
                 }
             }
