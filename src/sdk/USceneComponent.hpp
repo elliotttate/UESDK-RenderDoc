@@ -33,8 +33,4 @@ public:
 
     sdk::TArray<sdk::FName> get_all_socket_names();
 };
-
-class UPrimitiveComponent : public USceneComponent {
-    // todo, move to other file, etc blah blah whocares
-};
 }

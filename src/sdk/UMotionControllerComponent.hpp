@@ -1,6 +1,6 @@
 #pragma once
 
-#include "USceneComponent.hpp"
+#include "UPrimitiveComponent.hpp"
 #include "FName.hpp"
 
 namespace sdk {
