@@ -1,5 +1,7 @@
 #pragma once
 
+#include <expected>
+
 #include "USceneComponent.hpp"
 
 namespace sdk {
@@ -8,6 +10,7 @@ public:
     static UClass* static_class();
 
 public:
-    void set_render_in_main_pass(bool value);
+    std::expected<bool, bool> set_render_in_main_pass(bool value);
+    bool is_rendering_in_main_pass() const;
 };
 }

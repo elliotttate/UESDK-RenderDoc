@@ -9,15 +9,15 @@ UClass* UPrimitiveComponent::static_class() {
     return ptr;
 }
 
-void UPrimitiveComponent::set_render_in_main_pass(bool value) {
+std::expected<bool, bool> UPrimitiveComponent::set_render_in_main_pass(bool value) {
     const auto c = UPrimitiveComponent::static_class();
     if (c == nullptr) {
-        return;
+        return std::unexpected(false);
     }
 
     static const auto func = c->find_function(L"SetRenderInMainPass");
     if (func == nullptr) {
-        return;
+        return std::unexpected(false);
     }
 
     struct {
@@ -27,5 +27,10 @@ void UPrimitiveComponent::set_render_in_main_pass(bool value) {
     params.value = value;
 
     this->process_event(func, &params);
+    return true;
+}
+
+bool UPrimitiveComponent::is_rendering_in_main_pass() const {
+    return this->get_bool_property(L"bRenderInMainPass");
 }
 }
