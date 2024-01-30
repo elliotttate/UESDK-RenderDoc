@@ -2,6 +2,8 @@
 
 #include <expected>
 
+#include "common/UFunctionError.hpp"
+
 #include "USceneComponent.hpp"
 
 namespace sdk {
@@ -10,10 +12,12 @@ public:
     static UClass* static_class();
 
 public:
-    std::expected<bool, bool> set_render_in_main_pass(bool value);
+    std::expected<bool, common::UFunctionError> set_render_in_main_pass(bool value);
     bool is_rendering_in_main_pass() const;
 
-    std::expected<bool, bool> set_render_custom_depth(bool value);
+    std::expected<bool, common::UFunctionError> set_render_custom_depth(bool value);
     bool is_rendering_custom_depth() const;
+
+    std::expected<bool, common::UFunctionError> set_owner_no_see(bool value);
 };
 }

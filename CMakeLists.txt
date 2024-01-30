@@ -245,6 +245,7 @@ set(uesdk_SOURCES
 	"src/sdk/USceneComponent.hpp"
 	"src/sdk/UWorld.hpp"
 	"src/sdk/Utility.hpp"
+	"src/sdk/common/UFunctionError.hpp"
 	"src/sdk/structures/Enums.hpp"
 	"src/sdk/structures/FGuid.hpp"
 	"src/sdk/structures/FXRHMDData.hpp"
