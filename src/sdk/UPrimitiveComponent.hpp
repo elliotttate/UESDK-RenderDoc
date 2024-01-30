@@ -19,5 +19,17 @@ public:
     bool is_rendering_custom_depth() const;
 
     std::expected<bool, common::UFunctionError> set_owner_no_see(bool value);
+
+    void set_overall_visibility(bool value) {
+        if (const auto result = set_render_in_main_pass(value); !result.has_value()) {
+            USceneComponent::set_visibility(value, false);
+        }
+
+        set_owner_no_see(!value);
+
+        if (value == false) {
+            set_render_custom_depth(value);
+        }
+    }
 };
 }
