@@ -149,6 +149,7 @@ endif()
 # Target: uesdk
 set(uesdk_SOURCES
 	"src/sdk/AActor.cpp"
+	"src/sdk/AHUD.cpp"
 	"src/sdk/APawn.cpp"
 	"src/sdk/APlayerCameraManager.cpp"
 	"src/sdk/APlayerController.cpp"
@@ -195,6 +196,7 @@ set(uesdk_SOURCES
 	"src/sdk/USceneComponent.cpp"
 	"src/sdk/Utility.cpp"
 	"src/sdk/AActor.hpp"
+	"src/sdk/AHUD.hpp"
 	"src/sdk/APawn.hpp"
 	"src/sdk/APlayerCameraManager.hpp"
 	"src/sdk/APlayerController.hpp"
