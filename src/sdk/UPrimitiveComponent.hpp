@@ -20,8 +20,8 @@ public:
 
     std::expected<bool, common::UFunctionError> set_owner_no_see(bool value);
 
-    void set_overall_visibility(bool value) {
-        if (const auto result = set_render_in_main_pass(value); !result.has_value()) {
+    void set_overall_visibility(bool value, bool legacy = false) {
+        if (const auto result = set_render_in_main_pass(value); !result.has_value() || legacy) {
             USceneComponent::set_visibility(value, false);
         }
 
