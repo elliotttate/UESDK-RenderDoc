@@ -73,6 +73,22 @@ bool UObject::get_bool_property(std::wstring_view name) const {
     return prop->get_value_from_object((void*)this);
 }
 
+void UObject::set_bool_property(std::wstring_view name, bool value) {
+    const auto c = get_class();
+
+    if (c == nullptr) {
+        return;
+    }
+
+    const auto prop = (sdk::FBoolProperty*)c->find_property(name);
+
+    if (prop == nullptr) {
+        return;
+    }
+
+    prop->set_value_in_object((void*)this, value);
+}
+
 nlohmann::json UObject::to_json(const std::vector<std::wstring>& properties) const {
     nlohmann::json j;
 
