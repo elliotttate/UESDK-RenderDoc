@@ -26,7 +26,7 @@ public:
         }
 
         //set_owner_no_see(!value);
-        set_hidden_in_game(!value, false);
+        //set_hidden_in_game(!value, false);
 
         if (value == false) {
             set_render_custom_depth(value);
