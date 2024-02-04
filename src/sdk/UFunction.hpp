@@ -9,12 +9,16 @@ public:
     static void update_offsets();
 
     using NativeFunction = void(*)(sdk::UObject*, void*, void*);
-    NativeFunction get_native_function() const {
+    NativeFunction& get_native_function() const {
         return *(NativeFunction*)((uintptr_t)this + s_native_function_offset);
     }
 
-    uint32_t get_function_flags() const {
+    uint32_t& get_function_flags() const {
         return *(uint32_t*)((uintptr_t)this + s_function_flags_offset);
+    }
+
+    static uint32_t get_native_function_offset() {
+        return s_native_function_offset;
     }
 
 public: // flags
