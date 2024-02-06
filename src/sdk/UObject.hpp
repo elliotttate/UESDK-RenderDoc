@@ -18,6 +18,7 @@ public:
     }
 
     bool get_bool_property(std::wstring_view name) const;
+    void set_bool_property(std::wstring_view name, bool value);
 
     void* get_uproperty_data(std::wstring_view name) const;
     template <typename T>

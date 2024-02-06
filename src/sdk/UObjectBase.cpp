@@ -360,6 +360,17 @@ void UObjectBase::update_offsets_post_uobjectarray() {
     
     if (vtable_references.empty()) {
         SPDLOG_ERROR("[UObjectBase] Failed to find AddObject because vtable has no references 2");
+
+        if (core_uobject != nullptr) {
+            const auto add_object_export = GetProcAddress(core_uobject, "?AddObject@UObjectBase@@AEAAXVFName@@W4EInternalObjectFlags@@@Z");
+
+            if (add_object_export != nullptr) {
+                SPDLOG_INFO("[UObjectBase] Found AddObject (export fallback) at 0x{:X}", (uintptr_t)add_object_export);
+                s_add_object = (uintptr_t)add_object_export;
+                return;
+            }
+        }
+
         return;
     }
 

@@ -2,6 +2,8 @@
 
 #include <utility/Scan.hpp>
 #include <utility/Module.hpp>
+#include <utility/String.hpp>
+
 #include <spdlog/spdlog.h>
 
 #include <tracy/Tracy.hpp>
@@ -133,11 +135,12 @@ FMalloc* FMalloc::get() {
                     L"mimalloc",
                     L"stompmalloc",
                     L"Binned3",
+                    L"TBB",
                 };
 
                 for (const auto& name : allocator_names) {
                     if (utility::find_string_reference_in_path(fn, name)) {
-                        SPDLOG_INFO("[FMalloc::get] Found GMalloc at 0x{:x}", *disp);
+                        SPDLOG_INFO("[FMalloc::get] Found GMalloc \"{}\" at 0x{:x} (from vtable index {})", utility::narrow(name), *disp, i);
                         result = (FMalloc**)*disp;
                         return utility::ExhaustionResult::BREAK;
                     }

@@ -368,7 +368,14 @@ void UStruct::resolve_function_offsets(uint32_t child_search_start) try {
                 continue;
             }
 
-            if (utility::get_module_within(possible_native_fn)) {
+            if (const auto mod_addr = utility::get_module_within(possible_native_fn); mod_addr.has_value()) {
+                // Make sure this isn't a vtable.
+                const auto possible_addr_within_vtable = *(void**)possible_native_fn;
+
+                if (possible_addr_within_vtable != nullptr && utility::get_module_within(possible_addr_within_vtable).value_or(nullptr) == mod_addr.value()) {
+                    continue;
+                }
+
                 offsets_with_ptr_within_module[i]++;
             }
         } catch(...) {
