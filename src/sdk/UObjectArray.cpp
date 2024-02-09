@@ -388,7 +388,9 @@ FUObjectArray* FUObjectArray::get() try {
         try {
             if (auto item = result->get_object(0); item != nullptr) {
                 if (item->object != nullptr) {
-                    item->object->update_offsets();
+                    const auto next_object_entry = result->get_object(1);
+                    const auto next_object = next_object_entry != nullptr ? next_object_entry->object : nullptr;
+                    item->object->update_offsets(next_object);
                 }
             }
         } catch(...) {

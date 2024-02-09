@@ -3,6 +3,7 @@
 #include <Windows.h>
 #include <spdlog/spdlog.h>
 #include <utility/Scan.hpp>
+#include <utility/String.hpp>
 #include <utility/Module.hpp>
 
 #include <tracy/Tracy.hpp>
@@ -14,7 +15,7 @@
 #include "EngineModule.hpp"
 
 namespace sdk {
-void UObjectBase::update_offsets() {
+void UObjectBase::update_offsets(sdk::UObjectBase* next_object) {
     if (s_attempted_update_offsets) {
         return;
     }
@@ -46,8 +47,45 @@ void UObjectBase::update_offsets() {
 
         SPDLOG_INFO("[UObjectBase] Found ClassPrivate at offset 0x{:X}", i);
         s_class_private_offset = i;
+
+        // Preset offsets
         s_fname_offset = s_class_private_offset + sizeof(void*);
         s_outer_private_offset = s_fname_offset + sizeof(void*);
+
+        // Now go forward and look for either /Script/CoreUObject or just Object
+        for (auto j = s_class_private_offset + sizeof(void*); j < (i + sizeof(void*) + 0x20); j += sizeof(void*)) try {
+            const auto& potential_name = *(sdk::FName*)((uintptr_t)this + j);
+            const auto str = potential_name.to_string();
+            
+            if (str == L"/Script/CoreUObject") {
+                SPDLOG_INFO("[UObjectBase] Found FName at offset 0x{:X} ({})", j, utility::narrow(str));
+                s_fname_offset = j;
+                s_outer_private_offset = s_fname_offset + sizeof(void*);
+
+                if (next_object != nullptr && next_object->get_outer() == this) {
+                    SPDLOG_INFO("[UObjectBase] Found OuterPrivate at offset 0x{:X}", s_outer_private_offset);
+                    break;
+                } else if (next_object != nullptr && next_object->get_fname().to_string() == L"Object") {
+                    SPDLOG_INFO("[UObjectBase] OuterPrivate is invalid", j);
+
+                    for (auto k = 0; k < 0x100; k += sizeof(void*)) {
+                        const auto potential_outer = *(sdk::UObject**)((uintptr_t)next_object + k);
+
+                        if (potential_outer == this) {
+                            SPDLOG_INFO("[UObjectBase] Found OuterPrivate at offset 0x{:X}", k);
+                            s_outer_private_offset = k;
+                            break;
+                        }
+                    }
+                } else {
+                    SPDLOG_ERROR("[UObjectBase] Next object is not Object, cannot find OuterPrivate");
+                }
+
+                break;
+            }
+        } catch(...) {
+
+        }
         
         break;
     }

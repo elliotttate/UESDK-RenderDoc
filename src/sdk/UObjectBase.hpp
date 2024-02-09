@@ -10,7 +10,7 @@ class UFunction;
 
 class UObjectBase {
 public:
-    void update_offsets();
+    void update_offsets(sdk::UObjectBase* next_object);
     std::wstring get_full_name() const;
     void process_event(UFunction* function, void* params);
     void call_function(const wchar_t* name, void* params);
