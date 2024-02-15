@@ -70,7 +70,7 @@ shallow = true
 [fetch-content.kananlib]
 condition = "fetch-kananlib"
 git = "https://github.com/cursey/kananlib"
-tag = "ba66ffaeecfd201ac66310ddf0a4a98140f1441f"
+tag = "7aa1816f416d605189d9e3bb6a3c8819eb80ef01"
 
 [fetch-content.json]
 condition = "fetch-json"
