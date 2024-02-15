@@ -49,7 +49,7 @@ void FArrayProperty::update_offsets() {
             continue;
         }
 
-        if (c->get_name().to_string() == L"ObjectProperty") {
+        if (c->get_name().to_string_no_numbers() == L"ObjectProperty") {
             auto prop = (FObjectProperty*)value;
 
             if (prop->get_property_class() == scene_component) {

@@ -53,9 +53,9 @@ void UObjectBase::update_offsets(sdk::UObjectBase* next_object) {
         s_outer_private_offset = s_fname_offset + sizeof(void*);
 
         // Now go forward and look for either /Script/CoreUObject or just Object
-        for (auto j = s_class_private_offset + sizeof(void*); j < (i + sizeof(void*) + 0x20); j += sizeof(void*)) try {
+        for (auto j = s_fname_offset; j < (i + sizeof(void*) + 0x20); j += sizeof(void*)) try {
             const auto& potential_name = *(sdk::FName*)((uintptr_t)this + j);
-            const auto str = potential_name.to_string();
+            const auto str = potential_name.to_string_no_numbers();
             
             if (str == L"/Script/CoreUObject") {
                 SPDLOG_INFO("[UObjectBase] Found FName at offset 0x{:X} ({})", j, utility::narrow(str));
@@ -65,7 +65,7 @@ void UObjectBase::update_offsets(sdk::UObjectBase* next_object) {
                 if (next_object != nullptr && next_object->get_outer() == this) {
                     SPDLOG_INFO("[UObjectBase] Found OuterPrivate at offset 0x{:X}", s_outer_private_offset);
                     break;
-                } else if (next_object != nullptr && next_object->get_fname().to_string() == L"Object") {
+                } else if (next_object != nullptr && next_object->get_fname().to_string_no_numbers() == L"Object") {
                     SPDLOG_INFO("[UObjectBase] OuterPrivate is invalid", j);
 
                     for (auto k = 0; k < 0x100; k += sizeof(void*)) {
