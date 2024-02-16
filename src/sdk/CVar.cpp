@@ -734,13 +734,16 @@ bool IConsoleCommand::Execute(const std::wstring& args) {
 
 bool IConsoleCommand::Execute(const wchar_t* args) {
     std::vector<std::wstring> args_vec{};
-    std::wstringstream ss{};
 
-    // Split by spaces
-    while(ss.good()) {
-        std::wstring substr{};
-        std::getline(ss, substr, L' ');
-        args_vec.push_back(substr);
+    if (args != nullptr) {
+        std::wstringstream ss{args};
+
+        // Split by spaces
+        while(ss.good()) {
+            std::wstring substr{};
+            std::getline(ss, substr, L' ');
+            args_vec.push_back(substr);
+        }
     }
 
     return Execute(args_vec);

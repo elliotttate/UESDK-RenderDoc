@@ -3,6 +3,7 @@
 #include <Windows.h>
 #include <spdlog/spdlog.h>
 #include <utility/Scan.hpp>
+#include <utility/String.hpp>
 #include <utility/Module.hpp>
 
 #include <tracy/Tracy.hpp>
@@ -14,7 +15,7 @@
 #include "EngineModule.hpp"
 
 namespace sdk {
-void UObjectBase::update_offsets() {
+void UObjectBase::update_offsets(sdk::UObjectBase* next_object) {
     if (s_attempted_update_offsets) {
         return;
     }
@@ -46,8 +47,45 @@ void UObjectBase::update_offsets() {
 
         SPDLOG_INFO("[UObjectBase] Found ClassPrivate at offset 0x{:X}", i);
         s_class_private_offset = i;
+
+        // Preset offsets
         s_fname_offset = s_class_private_offset + sizeof(void*);
         s_outer_private_offset = s_fname_offset + sizeof(void*);
+
+        // Now go forward and look for either /Script/CoreUObject or just Object
+        for (auto j = s_fname_offset; j < (i + sizeof(void*) + 0x20); j += sizeof(void*)) try {
+            const auto& potential_name = *(sdk::FName*)((uintptr_t)this + j);
+            const auto str = potential_name.to_string_no_numbers();
+            
+            if (str == L"/Script/CoreUObject") {
+                SPDLOG_INFO("[UObjectBase] Found FName at offset 0x{:X} ({})", j, utility::narrow(str));
+                s_fname_offset = j;
+                s_outer_private_offset = s_fname_offset + sizeof(void*);
+
+                if (next_object != nullptr && next_object->get_outer() == this) {
+                    SPDLOG_INFO("[UObjectBase] Found OuterPrivate at offset 0x{:X}", s_outer_private_offset);
+                    break;
+                } else if (next_object != nullptr && next_object->get_fname().to_string_no_numbers() == L"Object") {
+                    SPDLOG_INFO("[UObjectBase] OuterPrivate is invalid", j);
+
+                    for (auto k = 0; k < 0x100; k += sizeof(void*)) {
+                        const auto potential_outer = *(sdk::UObject**)((uintptr_t)next_object + k);
+
+                        if (potential_outer == this) {
+                            SPDLOG_INFO("[UObjectBase] Found OuterPrivate at offset 0x{:X}", k);
+                            s_outer_private_offset = k;
+                            break;
+                        }
+                    }
+                } else {
+                    SPDLOG_ERROR("[UObjectBase] Next object is not Object, cannot find OuterPrivate");
+                }
+
+                break;
+            }
+        } catch(...) {
+
+        }
         
         break;
     }
@@ -360,6 +398,17 @@ void UObjectBase::update_offsets_post_uobjectarray() {
     
     if (vtable_references.empty()) {
         SPDLOG_ERROR("[UObjectBase] Failed to find AddObject because vtable has no references 2");
+
+        if (core_uobject != nullptr) {
+            const auto add_object_export = GetProcAddress(core_uobject, "?AddObject@UObjectBase@@AEAAXVFName@@W4EInternalObjectFlags@@@Z");
+
+            if (add_object_export != nullptr) {
+                SPDLOG_INFO("[UObjectBase] Found AddObject (export fallback) at 0x{:X}", (uintptr_t)add_object_export);
+                s_add_object = (uintptr_t)add_object_export;
+                return;
+            }
+        }
+
         return;
     }
 
@@ -414,10 +463,13 @@ void UObjectBase::update_offsets_post_uobjectarray() {
             if (std::string_view{ctx.instrux.Mnemonic}.starts_with("MOV") || std::string_view{ctx.instrux.Mnemonic}.starts_with("OR")) {
                 for (auto i = 0; i < ctx.instrux.OperandsCount; ++i) {
                     const auto& op = ctx.instrux.Operands[i];
-                    const size_t all_op_bits = op.Size < sizeof(void*) ? ((static_cast<size_t>(1) << op.Size * sizeof(void*)) - 1) : 0xFFFFFFFFFFFFFFFF;
 
-                    if (op.Type == ND_OP_IMM && (op.Info.Immediate.Imm & all_op_bits) == all_op_bits) {
-                        SPDLOG_INFO("[UObjectBase] Found 0xFFFFFFFF reference at 0x{:X}", ctx.addr);
+                    // We are removing the topmost bit because some optimizations will remove it.
+                    const size_t topmost_bit = op.Size < sizeof(void*) ? (1 << (op.Size * 8 - 1)) : 0x8000000000000000;
+                    const size_t all_op_bits = (op.Size < sizeof(void*) ? ((static_cast<size_t>(1) << op.Size * 8) - 1) : 0xFFFFFFFFFFFFFFFF) & ~topmost_bit;
+
+                    if (op.Type == ND_OP_IMM && (op.Info.Immediate.Imm & all_op_bits) == all_op_bits && all_op_bits != 0) {
+                        SPDLOG_INFO("[UObjectBase] Found {:x} reference at 0x{:X}", all_op_bits, ctx.addr);
                         correct_ref = ref + 4;
                         return utility::ExhaustionResult::BREAK;
                     }
@@ -452,10 +504,11 @@ void UObjectBase::update_offsets_post_uobjectarray() {
                 if (std::string_view{ctx.instrux.Mnemonic}.starts_with("MOV") || std::string_view{ctx.instrux.Mnemonic}.starts_with("OR")) {
                     for (auto i = 0; i < ctx.instrux.OperandsCount; ++i) {
                         const auto& op = ctx.instrux.Operands[i];
-                        const size_t all_op_bits = op.Size < sizeof(void*) ? ((static_cast<size_t>(1) << op.Size * sizeof(void*)) - 1) : 0xFFFFFFFFFFFFFFFF;
+                        const size_t topmost_bit = op.Size < sizeof(void*) ? (1 << (op.Size * 8 - 1)) : 0x8000000000000000;
+                        const size_t all_op_bits = (op.Size < sizeof(void*) ? ((static_cast<size_t>(1) << op.Size * 8) - 1) : 0xFFFFFFFFFFFFFFFF) & ~topmost_bit;
 
-                        if (op.Type == ND_OP_IMM && (op.Info.Immediate.Imm & all_op_bits) == all_op_bits) {
-                            SPDLOG_INFO("[UObjectBase] Found 0xFFFFFFFF reference at 0x{:X}", ctx.addr);
+                        if (op.Type == ND_OP_IMM && (op.Info.Immediate.Imm & all_op_bits) == all_op_bits && all_op_bits != 0) {
+                            SPDLOG_INFO("[UObjectBase] Found {:x} reference at 0x{:X}", all_op_bits, ctx.addr);
                             correct_ref = ref + 4;
                             break;
                         }
@@ -473,6 +526,14 @@ void UObjectBase::update_offsets_post_uobjectarray() {
         }
 
         SPDLOG_INFO("Skipping reference at 0x{:X} because it doesn't reference 0xFFFFFFFF", ref);
+    }
+
+    // If all failed, just fall back to the singular reference.
+    // Worst case scenario, the user crashes, but at least we tried.
+    // We can solve the crash issues as they come.
+    if (!correct_ref && vtable_references.size() == 1) {
+        SPDLOG_ERROR("[UObjectBase] Failed to find AddObject definitively, falling back to the only reference we found");
+        correct_ref = vtable_references[0] + 4;
     }
 
     if (!correct_ref) {

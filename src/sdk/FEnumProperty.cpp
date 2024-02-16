@@ -35,7 +35,7 @@ void FEnumProperty::update_offsets() {
             continue;
         }
 
-        if (c->get_name().to_string() == L"EnumProperty") {
+        if (c->get_name().to_string_no_numbers() == L"EnumProperty") {
             if (first_enum_property == nullptr) {
                 first_enum_property = (FEnumProperty*)prop;
             } else if (second_enum_property == nullptr) {
@@ -82,8 +82,8 @@ void FEnumProperty::update_offsets() {
         const auto potential_numeric_property_b_c = potential_numeric_property_b->get_class();
         
         if (potential_numeric_property_a_c != nullptr && potential_numeric_property_b_c != nullptr) {
-            const auto potential_prop_a_c_name = potential_numeric_property_a_c->get_name().to_string();
-            const auto potential_prop_b_c_name = potential_numeric_property_b_c->get_name().to_string();
+            const auto potential_prop_a_c_name = potential_numeric_property_a_c->get_name().to_string_no_numbers();
+            const auto potential_prop_b_c_name = potential_numeric_property_b_c->get_name().to_string_no_numbers();
 
             if (potential_prop_a_c_name == L"ByteProperty" && potential_prop_b_c_name == L"ByteProperty") {
                 s_underlying_prop_offset = i;

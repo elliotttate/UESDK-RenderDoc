@@ -100,12 +100,12 @@ if(UESDK_FETCH_SPDLOG OR UESDK_STANDALONE_BUILD) # fetch-spdlog
 
 endif()
 if(UESDK_FETCH_KANANLIB OR UESDK_STANDALONE_BUILD) # fetch-kananlib
-	message(STATUS "Fetching kananlib (ba66ffaeecfd201ac66310ddf0a4a98140f1441f)...")
+	message(STATUS "Fetching kananlib (7aa1816f416d605189d9e3bb6a3c8819eb80ef01)...")
 	FetchContent_Declare(kananlib SYSTEM
 		GIT_REPOSITORY
 			"https://github.com/cursey/kananlib"
 		GIT_TAG
-			ba66ffaeecfd201ac66310ddf0a4a98140f1441f
+			7aa1816f416d605189d9e3bb6a3c8819eb80ef01
 	)
 	FetchContent_MakeAvailable(kananlib)
 
@@ -149,6 +149,7 @@ endif()
 # Target: uesdk
 set(uesdk_SOURCES
 	"src/sdk/AActor.cpp"
+	"src/sdk/AHUD.cpp"
 	"src/sdk/APawn.cpp"
 	"src/sdk/APlayerCameraManager.cpp"
 	"src/sdk/APlayerController.cpp"
@@ -167,8 +168,10 @@ set(uesdk_SOURCES
 	"src/sdk/FRenderTargetPool.cpp"
 	"src/sdk/FSceneView.cpp"
 	"src/sdk/FStructProperty.cpp"
+	"src/sdk/FViewport.cpp"
 	"src/sdk/FViewportInfo.cpp"
 	"src/sdk/Globals.cpp"
+	"src/sdk/KismetSystemLibrary.cpp"
 	"src/sdk/ScriptMatrix.cpp"
 	"src/sdk/ScriptRotator.cpp"
 	"src/sdk/ScriptTransform.cpp"
@@ -184,15 +187,18 @@ set(uesdk_SOURCES
 	"src/sdk/UGameEngine.cpp"
 	"src/sdk/UGameViewportClient.cpp"
 	"src/sdk/UGameplayStatics.cpp"
+	"src/sdk/UHeadMountedDisplayFunctionLibrary.cpp"
 	"src/sdk/UMotionControllerComponent.cpp"
 	"src/sdk/UObject.cpp"
 	"src/sdk/UObjectArray.cpp"
 	"src/sdk/UObjectBase.cpp"
 	"src/sdk/UObjectHashTables.cpp"
+	"src/sdk/UPrimitiveComponent.cpp"
 	"src/sdk/UProperty.cpp"
 	"src/sdk/USceneComponent.cpp"
 	"src/sdk/Utility.cpp"
 	"src/sdk/AActor.hpp"
+	"src/sdk/AHUD.hpp"
 	"src/sdk/APawn.hpp"
 	"src/sdk/APlayerCameraManager.hpp"
 	"src/sdk/APlayerController.hpp"
@@ -212,8 +218,10 @@ set(uesdk_SOURCES
 	"src/sdk/FRenderTargetPool.hpp"
 	"src/sdk/FSceneView.hpp"
 	"src/sdk/FStructProperty.hpp"
+	"src/sdk/FViewport.hpp"
 	"src/sdk/FViewportInfo.hpp"
 	"src/sdk/Globals.hpp"
+	"src/sdk/KismetSystemLibrary.hpp"
 	"src/sdk/Math.hpp"
 	"src/sdk/RHICommandList.hpp"
 	"src/sdk/ScriptMatrix.hpp"
@@ -232,15 +240,18 @@ set(uesdk_SOURCES
 	"src/sdk/UGameEngine.hpp"
 	"src/sdk/UGameViewportClient.hpp"
 	"src/sdk/UGameplayStatics.hpp"
+	"src/sdk/UHeadMountedDisplayFunctionLibrary.hpp"
 	"src/sdk/UMotionControllerComponent.hpp"
 	"src/sdk/UObject.hpp"
 	"src/sdk/UObjectArray.hpp"
 	"src/sdk/UObjectBase.hpp"
 	"src/sdk/UObjectHashTables.hpp"
+	"src/sdk/UPrimitiveComponent.hpp"
 	"src/sdk/UProperty.hpp"
 	"src/sdk/USceneComponent.hpp"
 	"src/sdk/UWorld.hpp"
 	"src/sdk/Utility.hpp"
+	"src/sdk/common/UFunctionError.hpp"
 	"src/sdk/structures/Enums.hpp"
 	"src/sdk/structures/FGuid.hpp"
 	"src/sdk/structures/FXRHMDData.hpp"

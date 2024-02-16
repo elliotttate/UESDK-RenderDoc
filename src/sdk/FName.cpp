@@ -66,6 +66,10 @@ Present in both (and 5.0.3+):
 + 0x4 FNavigationMetaData
 */
 namespace detail {
+// Used as fallback if ToString is inlined
+std::optional<uintptr_t> s_init_name_pool{};
+std::optional<uintptr_t> s_name_pool{};
+
 std::optional<FName::ConstructorFn> get_constructor_from_candidate(std::wstring_view module_candidate, std::wstring_view str_candidate) try {
     ZoneScopedN("sdk::detail::get_constructor_from_candidate");
     SPDLOG_INFO("FName::get_constructor_from_candidate: str_candidate={}", utility::narrow(str_candidate.data()));
@@ -326,6 +330,7 @@ std::optional<FName::ToStringFn> standard_find_to_string() {
     SPDLOG_INFO("FName::get_to_string: containing_func={:x}", *containing_func);
 
     std::optional<uintptr_t> last_direct_call{};
+    std::optional<uintptr_t> last_direct_call_instruction_addr{};
     std::optional<FName::ToStringFn> result{};
 
     // It's known that FName::ToString precedes a string reference to TAutoWeakObjectPtr<%s%s>.
@@ -339,6 +344,7 @@ std::optional<FName::ToStringFn> standard_find_to_string() {
 
         if (std::string_view{ix.Mnemonic}.starts_with("CALL") && !ix.BranchInfo.IsIndirect) {
             last_direct_call = utility::calculate_absolute((ip + ix.Length) - 4);
+            last_direct_call_instruction_addr = ip;
             SPDLOG_INFO("Found a direct call to {:x} at {:x}", *last_direct_call, ip);
         }
 
@@ -406,7 +412,7 @@ std::optional<FName::ToStringFn> standard_find_to_string() {
                             SPDLOG_ERROR("FName::get_to_string: Failed to resolve displacement for next call");
                         }
                     }
-
+ 
                     return utility::ExhaustionResult::BREAK;
                 }
             }
@@ -418,6 +424,63 @@ std::optional<FName::ToStringFn> standard_find_to_string() {
     }
 
     SPDLOG_INFO("FName::get_to_string: result={:x}", (uintptr_t)*result);
+
+    // Get instructions behind the last direct call instruction to see if it calls InitNamePool
+    auto previous_instructions = utility::get_disassembly_behind(*last_direct_call_instruction_addr - 1);
+
+    // Check if ByteProperty exists already in the function we found
+    // if it does, that means it's not inlined.
+    bool is_not_inlined = utility::find_string_reference_in_path((uintptr_t)*result, "ByteProperty", true).has_value();
+
+    if (is_not_inlined) {
+        SPDLOG_INFO("FName::get_to_string: Found ByteProperty in function, not inlined");
+    }
+
+    if (!previous_instructions.empty() && !is_not_inlined) try {
+        std::reverse(previous_instructions.begin(), previous_instructions.end());
+
+        const auto last_call_insn = std::find_if(previous_instructions.begin(), previous_instructions.end(), [](const auto& instr) {
+            return std::string_view{instr.instrux.Mnemonic}.starts_with("CALL") && !instr.instrux.BranchInfo.IsIndirect;
+        });
+
+        if (last_call_insn != previous_instructions.end()) {
+            SPDLOG_INFO("FName::get_to_string: Examining InitNamePool call @ {:x}", last_call_insn->addr);
+            const auto called_fn = utility::resolve_displacement(last_call_insn->addr);
+
+            SPDLOG_INFO("FName::get_to_string: InitNamePool call resolved to {:x}", *called_fn);
+            
+            // Why is this not a wide string?
+            if (called_fn && utility::find_string_reference_in_path(*called_fn, "ByteProperty", false)) {
+                s_init_name_pool = *called_fn;
+                SPDLOG_INFO("FName::get_to_string: Found InitNamePool call @ {:x}->{:x}", last_call_insn->addr, *called_fn);
+
+                const auto previous_instruction = utility::resolve_instruction(last_call_insn->addr - 1);
+
+                if (previous_instruction && std::string_view{previous_instruction->instrux.Mnemonic}.starts_with("LEA")) {
+                    if (previous_instruction->instrux.Operands[0].Type == ND_OP_REG && previous_instruction->instrux.Operands[0].Info.Register.Reg == NDR_RCX) {
+                        const auto name_pool = utility::resolve_displacement(previous_instruction->addr);
+
+                        if (name_pool) {
+                            if (!utility::find_displacement_in_path((uintptr_t)*result, *name_pool, true)) {
+                                s_name_pool = *name_pool;
+                                SPDLOG_INFO("FName::get_to_string: Found NamePool @ {:x}", *name_pool);
+                            } else {
+                                SPDLOG_INFO("FName::ToString does not appear to be inlined (NamePool used within)");
+                            }
+                        } else {
+                            SPDLOG_ERROR("FName::get_to_string: Failed to resolve displacement for NamePool");
+                        }
+                    }
+                }
+            } else {
+                SPDLOG_ERROR("FName::get_to_string: Failed to find InitNamePool call");
+            }
+        } else {
+            SPDLOG_ERROR("FName::get_to_string: Failed to find InitNamePool call");
+        }
+    } catch(...) {
+        SPDLOG_ERROR("FName::get_to_string: Failed to examine InitNamePool call due to exception");
+    }
 
     return result;
 }
@@ -468,11 +531,64 @@ std::wstring FName::to_string() const {
 
     const auto fn = *to_string;
     TArray<wchar_t> buffer{};
-    /*wchar_t scratch[512]{};
-    buffer.data = scratch;
-    buffer.capacity = 512 * sizeof(wchar_t);*/
 
-    fn(this, &buffer);
+    if (detail::s_init_name_pool && detail::s_name_pool) {
+        try {
+            const auto** blocks = (const uint8_t**)((uintptr_t)*detail::s_name_pool + (sizeof(void*) * 2));
+
+            const auto block_index = this->a1 >> 16;
+            const auto offset = this->a1 & ((1 << 16) - 1);
+
+            // Case preserving not supported atm
+            struct FNameEntryHeader {
+                uint16_t wide : 1;
+                uint16_t hash : 5;
+                uint16_t len : 10;
+            };
+
+            struct FNameEntry {
+                FNameEntryHeader header;
+                union
+                {
+                    char ansi_name[1024];
+                    wchar_t wide_name[1024];
+                };
+            };
+
+            const auto block = blocks[block_index];
+            const auto name_entry = (FNameEntry*)(block + 2 * offset);
+
+            const auto len = std::min<uint32_t>(name_entry->header.len, 1024);
+
+            if (name_entry->header.wide) {
+                std::wstring result{};
+                result.resize(len);
+
+                memcpy(result.data(), name_entry->wide_name, len * sizeof(wchar_t));
+
+                if (this->a2 != 0) {
+                    result += L"_" + std::to_wstring(this->a2 - 1);
+                }
+
+                return result;
+            }
+
+            std::string narrow_result{};
+            narrow_result.resize(len);
+            memcpy(narrow_result.data(), name_entry->ansi_name, len);
+
+            if (this->a2 != 0) {
+                narrow_result += "_" + std::to_string(this->a2 - 1);
+            }
+
+            return utility::widen(narrow_result);
+        } catch(...) {
+            return std::wstring{};
+        }
+    } else {
+        // The usual non-inlined version
+        fn(this, &buffer);
+    }
 
     if (buffer.data != nullptr && buffer.count > 0) {
         return buffer.data;

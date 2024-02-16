@@ -45,6 +45,8 @@ void UField::update_offsets() {
 }
 
 void UStruct::resolve_field_offsets(uint32_t child_search_start) {
+    SPDLOG_INFO("[UStruct] Bruteforcing field offsets...");
+
     const auto matrix_scriptstruct = sdk::ScriptMatrix::static_struct();
     const auto vector_scriptstruct = sdk::ScriptVector::static_struct();
     const auto float_property = sdk::find_uobject(L"Class /Script/CoreUObject.FloatProperty");
@@ -66,6 +68,7 @@ void UStruct::resolve_field_offsets(uint32_t child_search_start) {
             continue;
         }
 
+        // Uh... todo... check if this is even necessary for the FField variants?
         const auto vtable = *(void**)potential_field;
 
         if (vtable == nullptr || IsBadReadPtr(vtable, sizeof(void*)) || ((uintptr_t)vtable & 1) != 0) {
@@ -82,7 +85,7 @@ void UStruct::resolve_field_offsets(uint32_t child_search_start) {
         // this means we found something that looks like the fields array, as well as resolving the offset to the name index.
         for (auto j = sizeof(void*); j < 0x100; ++j) try {
             const auto& possible_fname_a1 = *(FName*)((uintptr_t)potential_field + j);
-            const auto possible_name_a1 = possible_fname_a1.to_string();
+            const auto possible_name_a1 = possible_fname_a1.to_string_no_numbers();
 
             if (possible_name_a1 == L"X" || possible_name_a1 == L"Y" || possible_name_a1 == L"Z") {
                 SPDLOG_INFO("[UStruct] Found ChildProperties at offset 0x{:X}", i);
@@ -129,7 +132,7 @@ void UStruct::resolve_field_offsets(uint32_t child_search_start) {
                         // probe for a valid FName, FFieldClass should have one near the start of the struct.
                         for (auto l = 0; l < 0x100; l += sizeof(void*)) try {
                             const auto& possible_fname_ffc = *(FName*)((uintptr_t)potential_ffc + l);
-                            const auto possible_name_ffc = possible_fname_ffc.to_string();
+                            const auto possible_name_ffc = possible_fname_ffc.to_string_no_numbers();
 
                             if (possible_name_ffc == L"FloatProperty" || possible_name_ffc == L"DoubleProperty") {
                                 FField::s_class_offset = k;
@@ -173,7 +176,7 @@ void UStruct::resolve_field_offsets(uint32_t child_search_start) {
                     }
 
                     const auto& potential_next_field_fname = potential_next_field->get_field_name();
-                    const auto potential_next_field_name = potential_next_field_fname.to_string();
+                    const auto potential_next_field_name = potential_next_field_fname.to_string_no_numbers();
 
                     if (possible_name_a1 != potential_next_field_name &&
                         (potential_next_field_name == L"X" || potential_next_field_name == L"Y" || potential_next_field_name == L"Z")) 
@@ -200,7 +203,7 @@ void UStruct::resolve_field_offsets(uint32_t child_search_start) {
 
                         if (next_next != nullptr) try {
                             const auto& next_next_fname = next_next->get_field_name();
-                            const auto next_next_name = next_next_fname.to_string();
+                            const auto next_next_name = next_next_fname.to_string_no_numbers();
 
                             SPDLOG_INFO("[UStruct] Next Next Name: {}", utility::narrow(next_next_name));
 
@@ -368,7 +371,14 @@ void UStruct::resolve_function_offsets(uint32_t child_search_start) try {
                 continue;
             }
 
-            if (utility::get_module_within(possible_native_fn)) {
+            if (const auto mod_addr = utility::get_module_within(possible_native_fn); mod_addr.has_value()) {
+                // Make sure this isn't a vtable.
+                const auto possible_addr_within_vtable = *(void**)possible_native_fn;
+
+                if (possible_addr_within_vtable != nullptr && utility::get_module_within(possible_addr_within_vtable).value_or(nullptr) == mod_addr.value()) {
+                    continue;
+                }
+
                 offsets_with_ptr_within_module[i]++;
             }
         } catch(...) {

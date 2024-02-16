@@ -16,6 +16,7 @@
 #include "UObject.hpp"
 #include "UClass.hpp"
 #include "UProperty.hpp"
+#include "UFunction.hpp"
 #include "FName.hpp"
 #include "FField.hpp"
 #include "FStructProperty.hpp"
@@ -387,7 +388,9 @@ FUObjectArray* FUObjectArray::get() try {
         try {
             if (auto item = result->get_object(0); item != nullptr) {
                 if (item->object != nullptr) {
-                    item->object->update_offsets();
+                    const auto next_object_entry = result->get_object(1);
+                    const auto next_object = next_object_entry != nullptr ? next_object_entry->object : nullptr;
+                    item->object->update_offsets(next_object);
                 }
             }
         } catch(...) {
@@ -420,6 +423,7 @@ FUObjectArray* FUObjectArray::get() try {
         sdk::FArrayProperty::update_offsets();
         sdk::FEnumProperty::update_offsets();
         sdk::FProperty::update_offsets();
+        sdk::UFunction::update_offsets();
         //sdk::UObjectHashTables::get();
 
 #ifdef TESTING_GUOBJECTARRAY
