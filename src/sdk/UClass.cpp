@@ -88,6 +88,13 @@ void UStruct::resolve_field_offsets(uint32_t child_search_start) {
             const auto possible_name_a1 = possible_fname_a1.to_string_no_numbers();
 
             if (possible_name_a1 == L"X" || possible_name_a1 == L"Y" || possible_name_a1 == L"Z") {
+                if (possible_fname_a1.a1 == possible_fname_a1.a2 && possible_fname_a1.a1 != 0) {
+                    SPDLOG_INFO("[FName] Possible case preserving detected, {} == {} for {}", possible_fname_a1.a1, possible_fname_a1.a2, utility::narrow(possible_name_a1));
+                    FName::s_is_case_preserving = true;
+                }
+
+                FName::s_checked_case_preserving = true;
+
                 SPDLOG_INFO("[UStruct] Found ChildProperties at offset 0x{:X}", i);
                 SPDLOG_INFO("[UStruct] Found FField/UField Name at offset 0x{:X} ({})", j, utility::narrow(possible_name_a1));
                 s_child_properties_offset = i;
