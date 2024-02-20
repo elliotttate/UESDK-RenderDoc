@@ -19,6 +19,9 @@ struct FName {
     using ToStringFn = TArray<wchar_t>* (*)(const FName*, TArray<wchar_t>*);
     static std::optional<ToStringFn> get_to_string();
 
+    static inline bool s_is_case_preserving{false};
+    static inline bool s_checked_case_preserving{false};
+
     FName() 
     {
         
@@ -35,6 +38,7 @@ struct FName {
             return L"None";
         }
 
+        // Fix for case preserving?
         if (this->a1 != this->a2) {
             if (this->a2 != 0) {
                 return L"None";
@@ -50,6 +54,14 @@ struct FName {
         }
 
         return to_string();
+    }
+
+    int32_t get_number() const {
+        if (s_is_case_preserving) {
+            return *(int32_t*)((uintptr_t)&a2 + 4);
+        }
+
+        return a2;
     }
 
     int32_t a1{0};

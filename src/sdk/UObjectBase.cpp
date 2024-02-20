@@ -60,6 +60,8 @@ void UObjectBase::update_offsets(sdk::UObjectBase* next_object) {
             if (str == L"/Script/CoreUObject") {
                 SPDLOG_INFO("[UObjectBase] Found FName at offset 0x{:X} ({})", j, utility::narrow(str));
                 s_fname_offset = j;
+
+                // If this outer offset is not 0x20, then it means that FName is probably case preserving.
                 s_outer_private_offset = s_fname_offset + sizeof(void*);
 
                 if (next_object != nullptr && next_object->get_outer() == this) {
