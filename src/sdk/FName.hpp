@@ -33,6 +33,7 @@ struct FName {
     // usually through UObjectArray initialization
     // Has some extra checks to make sure we don't crash when calling to_string
     // In some games ToString crashes even with a try-catch so this is the best we can do
+    // this doesnt remove the numbers, just doesnt allow FNames with numbers to be converted
     std::wstring to_string_no_numbers() const {
         if (this->a1 == 0) {
             return L"None";
@@ -56,6 +57,8 @@ struct FName {
         return to_string();
     }
 
+    std::wstring to_string_remove_numbers() const;
+
     int32_t get_number() const {
         if (s_is_case_preserving) {
             return *(int32_t*)((uintptr_t)&a2 + 4);
@@ -64,7 +67,19 @@ struct FName {
         return a2;
     }
 
+    void set_number(int32_t number) {
+        if (s_is_case_preserving) {
+            *(int32_t*)((uintptr_t)&a2 + 4) = number;
+        } else {
+            a2 = number;
+        }
+    }
+
     int32_t a1{0};
     int32_t a2{0};
+};
+
+struct FNameCasePreserving : public FName {
+    int32_t a3{0};
 };
 }

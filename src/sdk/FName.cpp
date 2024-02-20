@@ -596,4 +596,16 @@ std::wstring FName::to_string() const {
 
     return std::wstring{};
 }
+
+std::wstring FName::to_string_remove_numbers() const {
+    if (s_is_case_preserving) {
+        auto fname_copy = *(sdk::FNameCasePreserving*)this;
+        fname_copy.set_number(0);
+        return fname_copy.to_string();
+    }
+
+    sdk::FName fname_copy = *this;
+    fname_copy.set_number(0);
+    return fname_copy.to_string();
+}
 }
