@@ -42,6 +42,14 @@ public:
         return *(FField**)((uintptr_t)this + s_child_properties_offset);
     }
 
+    int32_t get_properties_size() const {
+        return *(int32_t*)((uintptr_t)this + s_properties_size_offset);
+    }
+
+    int32_t get_min_alignment() const {
+        return *(int32_t*)((uintptr_t)this + s_min_alignment_offset);
+    }
+
     bool is_a(UStruct* other) const {
         for (auto super = this; super != nullptr; super = super->get_super_struct()) {
             if (super == other) {
