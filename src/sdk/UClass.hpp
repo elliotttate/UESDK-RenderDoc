@@ -65,6 +65,7 @@ protected:
     static inline uint32_t s_children_offset{0x48}; // For UField variants
     static inline uint32_t s_child_properties_offset{0x48}; // not correct always, we bruteforce it later // Children (old)/ChildProperties
     static inline uint32_t s_properties_size_offset{0x50}; // not correct always, we bruteforce it later
+    static inline uint32_t s_min_alignment_offset{0x54}; // not correct always, we bruteforce it later
 
     friend class UField;
 };
