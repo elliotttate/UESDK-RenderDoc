@@ -550,6 +550,26 @@ void UScriptStruct::update_offsets() {
     constexpr auto VECTOR_SIZE_FLOAT = 3 * sizeof(float);
     constexpr auto VECTOR_SIZE_DOUBLE = 3 * sizeof(double);
 
+    // Look for PropertiesSize
+    for (auto i = UStruct::s_super_struct_offset + sizeof(void*); i < 0x300; i += sizeof(int32_t)) try {
+        const int32_t properties_size_matrix = *(int32_t*)((uintptr_t)matrix_scriptstruct + i);
+        const int32_t properties_size_vector = *(int32_t*)((uintptr_t)vector_scriptstruct + i);
+        
+        if ((properties_size_matrix == MAT4_SIZE_FLOAT && properties_size_vector == VECTOR_SIZE_FLOAT) ||
+            (properties_size_matrix == MAT4_SIZE_DOUBLE && properties_size_vector == VECTOR_SIZE_DOUBLE))
+        {
+            s_properties_size_offset = i;
+            s_min_alignment_offset = i + sizeof(int32_t);
+
+            SPDLOG_INFO("[UScriptStruct] Found PropertiesSize at offset 0x{:X}", s_properties_size_offset);
+            SPDLOG_INFO("[UScriptStruct] Found MinAlignment at offset 0x{:X}", s_min_alignment_offset);
+            break;
+        }
+    } catch(...) {
+        continue;
+    }
+
+    // Look for StructOps
     for (auto i = UStruct::s_super_struct_offset + sizeof(void*); i < 0x300; i += sizeof(void*)) try {
         const auto value = *(sdk::UScriptStruct::StructOps**)((uintptr_t)matrix_scriptstruct + i);
 

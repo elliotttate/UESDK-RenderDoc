@@ -42,6 +42,14 @@ public:
         return *(FField**)((uintptr_t)this + s_child_properties_offset);
     }
 
+    int32_t get_properties_size() const {
+        return *(int32_t*)((uintptr_t)this + s_properties_size_offset);
+    }
+
+    int32_t get_min_alignment() const {
+        return *(int32_t*)((uintptr_t)this + s_min_alignment_offset);
+    }
+
     bool is_a(UStruct* other) const {
         for (auto super = this; super != nullptr; super = super->get_super_struct()) {
             if (super == other) {
@@ -65,6 +73,7 @@ protected:
     static inline uint32_t s_children_offset{0x48}; // For UField variants
     static inline uint32_t s_child_properties_offset{0x48}; // not correct always, we bruteforce it later // Children (old)/ChildProperties
     static inline uint32_t s_properties_size_offset{0x50}; // not correct always, we bruteforce it later
+    static inline uint32_t s_min_alignment_offset{0x54}; // not correct always, we bruteforce it later
 
     friend class UField;
 };
