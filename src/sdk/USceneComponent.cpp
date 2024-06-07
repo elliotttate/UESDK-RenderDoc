@@ -432,4 +432,74 @@ sdk::TArray<sdk::FName> USceneComponent::get_all_socket_names() {
 
     return std::move(params.result);
 }
+
+glm::vec3 USceneComponent::get_socket_location(const std::wstring& socket_name) {
+    static const auto func = static_class()->find_function(L"GetSocketLocation");
+
+    if (func == nullptr) {
+        return {};
+    }
+
+    static const auto fvector = sdk::ScriptVector::static_struct();
+    const auto is_ue5 = fvector->get_struct_size() == sizeof(glm::vec<3, double>);
+
+    if (is_ue5) {
+        struct {
+            FName socket_name{};
+            glm::vec<3, double> result{};
+        } params{};
+
+        params.socket_name = FName{socket_name};
+
+        this->process_event(func, &params);
+
+        return glm::vec3{params.result};
+    }
+
+    struct {
+        FName socket_name{};
+        glm::vec3 result{};
+    } params{};
+
+    params.socket_name = FName{socket_name};
+
+    this->process_event(func, &params);
+
+    return params.result;
+}
+
+glm::vec3 USceneComponent::get_socket_rotation(const std::wstring& socket_name) {
+    static const auto func = static_class()->find_function(L"GetSocketRotation");
+
+    if (func == nullptr) {
+        return {};
+    }
+
+    static const auto frotator = sdk::ScriptRotator::static_struct();
+    const auto is_ue5 = frotator->get_struct_size() == sizeof(glm::vec<3, double>);
+
+    if (is_ue5) {
+        struct {
+            FName socket_name{};
+            glm::vec<3, double> result{};
+        } params{};
+
+        params.socket_name = FName{socket_name};
+
+        this->process_event(func, &params);
+
+        return glm::vec3{params.result};
+    }
+
+    struct {
+        FName socket_name{};
+        glm::vec3 result{};
+    } params{};
+
+    params.socket_name = FName{socket_name};
+
+    this->process_event(func, &params);
+
+    return params.result;
+}
 }

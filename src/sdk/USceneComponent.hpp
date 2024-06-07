@@ -32,5 +32,7 @@ public:
     USceneComponent* get_attach_parent();
 
     sdk::TArray<sdk::FName> get_all_socket_names();
+    glm::vec3 get_socket_location(const std::wstring& socket_name);
+    glm::vec3 get_socket_rotation(const std::wstring& socket_name);
 };
 }
