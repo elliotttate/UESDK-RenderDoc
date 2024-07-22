@@ -5,6 +5,7 @@
 
 #include "Math.hpp"
 
+#include "FMalloc.hpp"
 #include "FSceneView.hpp"
 
 namespace sdk {
@@ -234,8 +235,16 @@ struct FWeakReferencer {
         uint64_t poopdata{};
     };
 
-    void allocate_naive() {
-        controller = new FReferenceControllerBase{};
+    void allocate_naive(bool use_fmalloc = false) {
+        if (!use_fmalloc) {
+            controller = new FReferenceControllerBase{};
+        } else {
+            if (auto fmalloc = sdk::FMalloc::get(); fmalloc != nullptr) {
+                controller = (FReferenceControllerBase*)fmalloc->malloc(sizeof(FReferenceControllerBase));
+            } else {
+                controller = new FReferenceControllerBase{};
+            }
+        }
     }
 
     FReferenceControllerBase* controller{};
@@ -243,9 +252,18 @@ struct FWeakReferencer {
 
 template<typename ReferencedType>
 struct TWeakPtr {
-    void allocate_naive() {
+    void allocate_naive(bool use_fmalloc = false) {
         counter.allocate_naive();
-        reference = new ReferencedType{};
+
+        if (!use_fmalloc) {
+            reference = new ReferencedType{};
+        } else {
+            if (auto fmalloc = sdk::FMalloc::get(); fmalloc != nullptr) {
+                reference = (ReferencedType*)fmalloc->malloc(sizeof(ReferencedType));
+            } else {
+                reference = new ReferencedType{};
+            }
+        }
     }
 
     ReferencedType* reference;
