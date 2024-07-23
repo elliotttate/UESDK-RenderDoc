@@ -241,6 +241,7 @@ struct FWeakReferencer {
         } else {
             if (auto fmalloc = sdk::FMalloc::get(); fmalloc != nullptr) {
                 controller = (FReferenceControllerBase*)fmalloc->malloc(sizeof(FReferenceControllerBase));
+                new (controller) FReferenceControllerBase{};
             } else {
                 controller = new FReferenceControllerBase{};
             }
@@ -260,6 +261,7 @@ struct TWeakPtr {
         } else {
             if (auto fmalloc = sdk::FMalloc::get(); fmalloc != nullptr) {
                 reference = (ReferencedType*)fmalloc->malloc(sizeof(ReferencedType));
+                new (reference) ReferencedType{};
             } else {
                 reference = new ReferencedType{};
             }
