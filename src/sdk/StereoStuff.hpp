@@ -254,7 +254,7 @@ struct FWeakReferencer {
 template<typename ReferencedType>
 struct TWeakPtr {
     void allocate_naive(bool use_fmalloc = false) {
-        counter.allocate_naive();
+        counter.allocate_naive(use_fmalloc);
 
         if (!use_fmalloc) {
             reference = new ReferencedType{};
