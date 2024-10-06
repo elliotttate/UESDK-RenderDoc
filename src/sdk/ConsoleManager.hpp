@@ -46,7 +46,7 @@ public:
         std::transform(lower_name.begin(), lower_name.end(), lower_name.begin(), ::towlower);
 
         for (auto& element : m_console_objects) {
-            if (element.key != nullptr) {
+            if (element.key != nullptr) try {
                 // case insensitive compare
                 std::wstring lower_key = element.key;
                 std::transform(lower_key.begin(), lower_key.end(), lower_key.begin(), ::towlower);
@@ -54,6 +54,8 @@ public:
                 if (lower_key == lower_name) {
                     return element.value;
                 }
+            } catch(...) {
+                continue;
             }
         }
 
