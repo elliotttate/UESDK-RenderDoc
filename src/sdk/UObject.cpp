@@ -117,6 +117,8 @@ nlohmann::json UObject::to_json(const std::vector<std::wstring>& properties) con
             case "IntProperty"_fnv:
             case "FloatProperty"_fnv:
             case "DoubleProperty"_fnv:
+            case "ByteProperty"_fnv:
+            case "UInt16Property"_fnv:
                 wanted_properties.push_back((sdk::FProperty*)prop);
                 break;
             default:
@@ -164,6 +166,12 @@ nlohmann::json UObject::to_json(const std::vector<std::wstring>& properties) con
             break;
         case "DoubleProperty"_fnv:
             j_properties[prop_field_name] = *prop->get_data<double>(this);
+            break;
+        case "ByteProperty"_fnv:
+            j_properties[prop_field_name] = *prop->get_data<uint8_t>(this);
+            break;
+        case "UInt16Property"_fnv:
+            j_properties[prop_field_name] = *prop->get_data<uint16_t>(this);
             break;
         default:
             break;
@@ -238,6 +246,24 @@ void UObject::from_json(const nlohmann::json& j) {
             }
 
             *prop->get_data<double>(this) = value.get<double>();
+            break;
+        }
+        case "ByteProperty"_fnv:
+        {
+            if (!value.is_number_unsigned()) {
+                continue;
+            }
+
+            *prop->get_data<uint8_t>(this) = value.get<uint8_t>();
+            break;
+        }
+        case "UInt16Property"_fnv:
+        {
+            if (!value.is_number_unsigned()) {
+                continue;
+            }
+
+            *prop->get_data<uint16_t>(this) = value.get<uint16_t>();
             break;
         }
         default:
