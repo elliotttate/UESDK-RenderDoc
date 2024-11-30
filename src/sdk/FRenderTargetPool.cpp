@@ -8,8 +8,8 @@
 #include "FRenderTargetPool.hpp"
 
 namespace sdk {
-std::optional<uintptr_t> FRenderTargetPool::get_find_free_element_fn() {
-    static auto result = []() -> std::optional<uintptr_t> {
+std::optional<uintptr_t> FRenderTargetPool::get_find_free_element_fn(bool is_ue5) {
+    static auto result = [is_ue5]() -> std::optional<uintptr_t> {
         SPDLOG_INFO("Attempting to find FRenderTargetPool::FindFreeElement");
 
         std::vector<std::wstring> potential_modules {
@@ -24,6 +24,47 @@ std::optional<uintptr_t> FRenderTargetPool::get_find_free_element_fn() {
             if (module == nullptr) {
                 SPDLOG_INFO("Failed to find module {}, skipping", utility::narrow(module_name));
                 continue;
+            }
+
+            if (is_ue5) {
+                const auto ui_target_rt_str = utility::scan_string(module, L"UITargetRT", true);
+
+                if (!ui_target_rt_str) {
+                    SPDLOG_ERROR("Failed to find UITargetRT string");
+                    continue;
+                }
+
+                SPDLOG_INFO("Found UITargetRT string at {:x}", *ui_target_rt_str);
+
+                const auto ui_target_rt_ref = utility::scan_displacement_reference(module, *ui_target_rt_str);
+
+                if (!ui_target_rt_ref) {
+                    SPDLOG_ERROR("Failed to find reference to UITargetRT string");
+                    continue;
+                }
+
+                const auto ui_target_rt_post_instruction = *ui_target_rt_ref + 4; // Skip immediate
+
+                // Scan forward for a call instruction, which is the call to FRenderTargetPool::FindFreeElement
+                const auto call_insn = utility::find_pattern_in_path((uint8_t*)ui_target_rt_post_instruction, 100, false, "E8 ? ? ? ?");
+
+                if (!call_insn) {
+                    SPDLOG_ERROR("Failed to find call to FRenderTargetPool::FindFreeElement");
+                    continue;
+                }
+
+                SPDLOG_INFO("Found FRenderTargetPool::FindFreeElement call at {:x}", call_insn->addr);
+
+                const auto result = utility::calculate_absolute(call_insn->addr + 1);
+
+                if (!result) {
+                    SPDLOG_ERROR("Failed to calculate absolute address from call instruction");
+                    continue;
+                }
+
+                SPDLOG_INFO("Found FRenderTargetPool::FindFreeElement at {:x}", result);
+
+                return result;
             }
 
             // Other strings can be used if this one falls flat later on
