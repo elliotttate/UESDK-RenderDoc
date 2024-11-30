@@ -100,12 +100,12 @@ if(UESDK_FETCH_SPDLOG OR UESDK_STANDALONE_BUILD) # fetch-spdlog
 
 endif()
 if(UESDK_FETCH_KANANLIB OR UESDK_STANDALONE_BUILD) # fetch-kananlib
-	message(STATUS "Fetching kananlib (7aa1816f416d605189d9e3bb6a3c8819eb80ef01)...")
+	message(STATUS "Fetching kananlib (61a04d4219e3cb81b524a6990d3924289982bbf6)...")
 	FetchContent_Declare(kananlib SYSTEM
 		GIT_REPOSITORY
 			"https://github.com/cursey/kananlib"
 		GIT_TAG
-			7aa1816f416d605189d9e3bb6a3c8819eb80ef01
+			61a04d4219e3cb81b524a6990d3924289982bbf6
 	)
 	FetchContent_MakeAvailable(kananlib)
 
