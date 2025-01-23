@@ -9,6 +9,37 @@
 
 namespace sdk {
 namespace slate {
+std::optional<uintptr_t> locate_draw_window_renderthread_fn_alternate() {
+    static auto result = []() -> std::optional<uintptr_t> {
+        ZoneScopedN("sdk::slate::locate_draw_window_renderthread_fn_alternate static init");
+        SPDLOG_INFO("Attempting to locate SlateRHIRenderer::DrawWindow_RenderThread (alternate scan)");
+
+        const auto module = sdk::get_ue_module(L"SlateRHIRenderer");
+
+        if (!module) {
+            SPDLOG_ERROR("Failed to get module");
+            return std::nullopt;
+        }
+
+        const auto ref = utility::find_function_from_string_ref(module, L"SlateBatches", true);
+
+        if (ref) {
+            const auto func = utility::find_function_start_with_call(*ref);
+
+            if (func) {
+                SPDLOG_INFO("Found SlateRHIRenderer::DrawWindow_RenderThread at {:x}", *func);
+                return func;
+            }
+        }
+
+        SPDLOG_ERROR("Failed to locate SlateRHIRenderer::DrawWindow_RenderThread (alternate scan)");
+
+        return std::nullopt;
+    }();
+
+    return result;
+}
+
 std::optional<uintptr_t> locate_draw_window_renderthread_fn() {
     static auto result = []() -> std::optional<uintptr_t> {
         ZoneScopedN("sdk::slate::locate_draw_window_renderthread_fn static init");
