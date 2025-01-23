@@ -226,12 +226,98 @@ std::optional<uintptr_t> UEngine::get_stereo_rendering_device_offset() {
         std::optional<uintptr_t> result{};
         bool is_next_call_isstereoscopic3d = false;
 
+        auto analyze_fn = [&](INSTRUX& ix, uintptr_t ex_ip) {
+            // Skip this call if it's not IsStereoscopic3D (GEngine in RCX right before the call).
+            if (!is_next_call_isstereoscopic3d) {
+                return utility::ExhaustionResult::STEP_OVER;
+            }
+
+            is_next_call_isstereoscopic3d = false;
+
+            // Emulate from this call now and find the first instruction that accesses the GEngine from any register
+            // Use the offset it accesses as the offset to StereoRenderingDevice.
+            const auto is_stereoscopic_3d_fn = utility::calculate_absolute(ex_ip + 1);
+            auto emu = utility::ShemuContext{*utility::get_module_within(is_stereoscopic_3d_fn)};
+
+            emu.ctx->Registers.RegRax = 0;
+            emu.ctx->Registers.RegRip = (ND_UINT64)is_stereoscopic_3d_fn;
+            emu.ctx->Registers.RegRcx = (ND_UINT64)*engine;
+            emu.ctx->Registers.RegRdx = 0; // Null viewport on purpose
+            emu.ctx->MemThreshold = 100;
+
+            while(true) try {
+                if (emu.ctx->InstructionsCount > 200) {
+                    break;
+                }
+
+                const auto ip = emu.ctx->Registers.RegRip;
+                const auto bytes = (uint8_t*)ip;
+                const auto decoded = utility::decode_one((uint8_t*)ip);
+
+                if (decoded) {
+                    const auto is_call = std::string_view{decoded->Mnemonic}.starts_with("CALL");
+
+                    if (decoded->MemoryAccess & ND_ACCESS_ANY_WRITE || is_call) {
+                        SPDLOG_INFO("Skipping write to memory instruction at {:x} ({:x} bytes, landing at {:x})", ip, decoded->Length, ip + decoded->Length);
+                        emu.ctx->Registers.RegRip += decoded->Length;
+                        emu.ctx->Instruction = *decoded; // pseudo-emulate the instruction
+                        ++emu.ctx->InstructionsCount;
+                        continue;
+                    } else if (emu.emulate() != SHEMU_SUCCESS) { // only emulate the non-memory write instructions
+                        SPDLOG_INFO("Emulation failed at {:x} ({:x} bytes, landing at {:x})", ip, decoded->Length, ip + decoded->Length);
+                        // instead of just adding it onto the RegRip, we need to use the ip we had previously from the decode
+                        // because the emulator can move the instruction pointer after emulate() is called
+                        emu.ctx->Registers.RegRip = ip + decoded->Length;
+                        ++emu.ctx->InstructionsCount;
+                        continue;
+                    }
+
+                    // Check if instruction is mov reg1, [reg2 + offset]
+                    // Check if reg2 is GEngine and grab the offset
+                    const auto& emu_ix = emu.ctx->Instruction;
+
+                    if (emu_ix.Instruction == ND_INS_MOV && 
+                        emu_ix.Operands[0].Type == ND_OP_REG && 
+                        emu_ix.Operands[1].Type == ND_OP_MEM &&
+                        emu_ix.Operands[1].Info.Memory.HasBase &&
+                        emu_ix.Operands[1].Info.Memory.HasDisp) 
+                    {
+                        const auto reg1 = emu_ix.Operands[0].Info.Register.Reg;
+                        const auto reg2 = emu_ix.Operands[1].Info.Memory.Base;
+                        const auto offset = emu_ix.Operands[1].Info.Memory.Disp;
+
+                        const auto regs = (uintptr_t*)&emu.ctx->Registers;
+                        const auto reg_value = regs[reg2];
+
+                        if (reg_value == (uintptr_t)*engine) {
+                            SPDLOG_INFO("Found GEngine->StereoRenderingDevice access at {:x} (offset: {:x})", ip, offset);
+                            result = offset;
+                            break;
+                        }
+                    }
+                }
+            } catch(...) {
+                SPDLOG_ERROR("Encountered exception while emulating IsStereoscopic3D!");
+                return utility::ExhaustionResult::BREAK;
+            }
+
+            return utility::ExhaustionResult::BREAK;
+        };
+
+        std::vector<uintptr_t> seen_callsites{};
+
         // Linearly disassemble all instructions in UGameViewportClient::Draw.
         // When we hit a function that takes GEngine in RCX, we know that the next function call is IsStereoscopic3D.
         // We will then emulate that function to find accesses to any offsets within GEngine.
         utility::exhaustive_decode((uint8_t*)*game_viewport_client_draw, 50, [&](INSTRUX& ix, uintptr_t ex_ip) -> utility::ExhaustionResult {
             if (result) {
                 return utility::ExhaustionResult::BREAK;
+            }
+
+            if (ix.BranchInfo.IsBranch && !ix.BranchInfo.IsConditional && std::string_view{ix.Mnemonic}.starts_with("CALL")) {
+                if (*(uint8_t*)ex_ip == 0xE8) { // CALL rel32
+                    seen_callsites.push_back(ex_ip);
+                }
             }
 
             // mov rcx, addr
@@ -247,85 +333,32 @@ std::optional<uintptr_t> UEngine::get_stereo_rendering_device_offset() {
             }
 
             if (ix.BranchInfo.IsBranch && !ix.BranchInfo.IsConditional && std::string_view{ix.Mnemonic}.starts_with("CALL")) {
-                // Skip this call if it's not IsStereoscopic3D (GEngine in RCX right before the call).
-                if (!is_next_call_isstereoscopic3d) {
-                    return utility::ExhaustionResult::STEP_OVER;
-                }
-
-                is_next_call_isstereoscopic3d = false;
-
-                // Emulate from this call now and find the first instruction that accesses the GEngine from any register
-                // Use the offset it accesses as the offset to StereoRenderingDevice.
-                const auto is_stereoscopic_3d_fn = utility::calculate_absolute(ex_ip + 1);
-                auto emu = utility::ShemuContext{*utility::get_module_within(is_stereoscopic_3d_fn)};
-
-                emu.ctx->Registers.RegRax = 0;
-                emu.ctx->Registers.RegRip = (ND_UINT64)is_stereoscopic_3d_fn;
-                emu.ctx->Registers.RegRcx = (ND_UINT64)*engine;
-                emu.ctx->Registers.RegRdx = 0; // Null viewport on purpose
-                emu.ctx->MemThreshold = 100;
-
-                while(true) try {
-                    if (emu.ctx->InstructionsCount > 200) {
-                        break;
-                    }
-
-                    const auto ip = emu.ctx->Registers.RegRip;
-                    const auto bytes = (uint8_t*)ip;
-                    const auto decoded = utility::decode_one((uint8_t*)ip);
-
-                    if (decoded) {
-                        const auto is_call = std::string_view{decoded->Mnemonic}.starts_with("CALL");
-
-                        if (decoded->MemoryAccess & ND_ACCESS_ANY_WRITE || is_call) {
-                            SPDLOG_INFO("Skipping write to memory instruction at {:x} ({:x} bytes, landing at {:x})", ip, decoded->Length, ip + decoded->Length);
-                            emu.ctx->Registers.RegRip += decoded->Length;
-                            emu.ctx->Instruction = *decoded; // pseudo-emulate the instruction
-                            ++emu.ctx->InstructionsCount;
-                            continue;
-                        } else if (emu.emulate() != SHEMU_SUCCESS) { // only emulate the non-memory write instructions
-                            SPDLOG_INFO("Emulation failed at {:x} ({:x} bytes, landing at {:x})", ip, decoded->Length, ip + decoded->Length);
-                            // instead of just adding it onto the RegRip, we need to use the ip we had previously from the decode
-                            // because the emulator can move the instruction pointer after emulate() is called
-                            emu.ctx->Registers.RegRip = ip + decoded->Length;
-                            ++emu.ctx->InstructionsCount;
-                            continue;
-                        }
-
-                        // Check if instruction is mov reg1, [reg2 + offset]
-                        // Check if reg2 is GEngine and grab the offset
-                        const auto& emu_ix = emu.ctx->Instruction;
-
-                        if (emu_ix.Instruction == ND_INS_MOV && 
-                            emu_ix.Operands[0].Type == ND_OP_REG && 
-                            emu_ix.Operands[1].Type == ND_OP_MEM &&
-                            emu_ix.Operands[1].Info.Memory.HasBase &&
-                            emu_ix.Operands[1].Info.Memory.HasDisp) 
-                        {
-                            const auto reg1 = emu_ix.Operands[0].Info.Register.Reg;
-                            const auto reg2 = emu_ix.Operands[1].Info.Memory.Base;
-                            const auto offset = emu_ix.Operands[1].Info.Memory.Disp;
-
-                            const auto regs = (uintptr_t*)&emu.ctx->Registers;
-                            const auto reg_value = regs[reg2];
-
-                            if (reg_value == (uintptr_t)*engine) {
-                                SPDLOG_INFO("Found GEngine->StereoRenderingDevice access at {:x} (offset: {:x})", ip, offset);
-                                result = offset;
-                                break;
-                            }
-                        }
-                    }
-                } catch(...) {
-                    SPDLOG_ERROR("Encountered exception while emulating IsStereoscopic3D!");
-                    return utility::ExhaustionResult::BREAK;
-                }
-
-                return utility::ExhaustionResult::BREAK;
+                return analyze_fn(ix, ex_ip);
             }
 
             return utility::ExhaustionResult::CONTINUE;
         });
+
+        // More aggressive scan for weird compiler optimizations
+        if (!result) {
+            for (const auto callsite : seen_callsites) {
+                const auto call_dest = utility::calculate_absolute(callsite + 1);
+
+                if (auto ptr_in_path = utility::find_pointer_in_path(call_dest, *engine, false)) {
+                    SPDLOG_INFO("Found GEngine access at {:x}, {:x}", call_dest, ptr_in_path->addr);
+
+                    auto ix = utility::decode_one((uint8_t*)callsite);
+
+                    if (ix) {
+                        is_next_call_isstereoscopic3d = true;
+
+                        if (analyze_fn(*ix, callsite) == utility::ExhaustionResult::BREAK) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
 
         return result;
     }();
