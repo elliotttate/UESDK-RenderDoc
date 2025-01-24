@@ -206,6 +206,13 @@ FMalloc* FMalloc::get() {
             uint32_t distance_from_ret = 0;
             utility::exhaustive_decode((uint8_t*)fn, 100, [&](utility::ExhaustionContext& ctx) -> utility::ExhaustionResult {
                 ++distance_from_ret;
+
+                // Some games have calls to __chkstk which will throw off the counter.
+                // We only care about how many main body instructions there are.
+                if (ctx.instrux.BranchInfo.IsBranch && std::string_view{ctx.instrux.Mnemonic}.starts_with("CALL")) {
+                    return utility::ExhaustionResult::STEP_OVER;
+                }
+
                 return utility::ExhaustionResult::CONTINUE;
             });
 
