@@ -248,6 +248,18 @@ std::optional<FName::ToStringFn> inlined_find_to_string() try {
 
         auto result = attempt_find_from_addr(*str_ref);
 
+        if (result) {
+            // lea ?, [? - 0x1000]
+            // mov byte ptr[?], 0
+            // cmp ?, ?
+            // jnz short ?
+            if (utility::find_pattern_in_path((uint8_t*)*result, 25, false, "4D ? ? 00 F0 FF FF 41 ? ? 00 4D ? ? 75 ?")) {
+                // This means we found chkstk instead of what we want...
+                result = std::nullopt;
+                SPDLOG_WARN("FName::get_to_string (inlined): Found chkstk instead of the function we want, falling back");
+            }
+        }
+
         // very alternative scan, for when this isn't inlined...
         if (!result) {
             SPDLOG_INFO("Attempting to perform alternative scan to the alternative scan");

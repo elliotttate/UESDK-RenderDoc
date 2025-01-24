@@ -86,7 +86,7 @@ void UObjectBase::update_offsets(sdk::UObjectBase* next_object) {
                 break;
             }
         } catch(...) {
-
+            SPDLOG_WARN("[UObjectBase] Exception while searching for FName at offset 0x{:X}", j);
         }
         
         break;
