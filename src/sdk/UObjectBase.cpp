@@ -86,7 +86,7 @@ void UObjectBase::update_offsets(sdk::UObjectBase* next_object) {
                 break;
             }
         } catch(...) {
-
+            SPDLOG_WARN("[UObjectBase] Exception while searching for FName at offset 0x{:X}", j);
         }
         
         break;
@@ -364,6 +364,38 @@ void UObjectBase::update_offsets_post_uobjectarray() {
     });
 
     if (s_destructor) {
+        // Fixes for games where __chkstk is being used.
+        // __chkstk causes the branch start to be in the middle of the function, which is not what we want.
+        const auto module_within = utility::get_module_within(*s_destructor).value_or(utility::get_executable());
+        const auto real_start = utility::find_function_start(*s_destructor);
+
+        if (real_start && real_start != *s_destructor) {
+            // Check if there's a legitimate call reference to the destructor
+            // Not using utility::find_function_start_with_call because it doesn't actually look through all references.
+            const auto call_ref = utility::scan_relative_reference(module_within, *real_start, [](uintptr_t addr) -> bool {
+                SPDLOG_INFO("[UObjectBase] Checking 0x{:X}", addr);
+
+                if (*(uint8_t*)(addr - 1) != 0xE8) {
+                    return false;
+                }
+
+                // Now do a double check if it's a real call instruction and not garbage data
+                if (auto resolved = utility::resolve_instruction(addr)) {
+                    const auto mnem_view = std::string_view{resolved->instrux.Mnemonic};
+                    if (mnem_view.starts_with("CALL")) {
+                        return true;
+                    }
+                }
+
+                return false;
+            });
+
+            if (call_ref) {
+                SPDLOG_INFO("[UObjectBase] Correcting destructor from 0x{:X} to 0x{:X}", *s_destructor, *real_start);
+                s_destructor = *real_start;
+            }
+        }
+
         SPDLOG_INFO("[UObjectBase] Found destructor at 0x{:X}", *s_destructor);
     } else {
         SPDLOG_ERROR("[UObjectBase] Failed to find destructor");
