@@ -71,6 +71,7 @@ std::optional<uintptr_t> FSceneView::get_constructor_address() {
             const auto translucent_func = utility::find_function_start_with_call(translucent_ref);
 
             if (!translucent_func) {
+                SPDLOG_WARN("[FSceneView] Failed to find function start (with call) for reference at 0x{:x}", translucent_ref);
                 continue;
             }
 
@@ -91,6 +92,13 @@ std::optional<uintptr_t> FSceneView::get_constructor_address() {
 
         const wchar_t target_string[] = L"vr.InstancedStereo";
         const size_t target_length = sizeof(target_string) - sizeof(wchar_t);  // Do not count the null terminator
+
+        struct FunctionRef {
+            uintptr_t fn;
+            size_t refcount;
+        };
+
+        std::vector<FunctionRef> correct_functions{};
 
         for (const auto& translucent_function : translucent_functions) {
             SPDLOG_INFO("[FSceneView] Exhaustively searching for references to vr.InstancedStereo in 0x{:x}", translucent_function);
@@ -123,8 +131,23 @@ std::optional<uintptr_t> FSceneView::get_constructor_address() {
                     }
 
                     if (std::memcmp(potential_string, target_string, target_length) == 0) {
+                        FunctionRef ref{};
+                        ref.fn = translucent_function;
+
+                        utility::scan_relative_reference(module, translucent_function, [&](uintptr_t call_ip) -> bool {
+                            if (auto resolved = utility::resolve_instruction(call_ip)) {
+                                if (utility::resolve_displacement(resolved->addr).value_or(0) == translucent_function) {
+                                    ref.refcount++;
+                                }
+                            }
+                            return false;
+                        });
+
                         SPDLOG_INFO("[FSceneView] Found correct displacement at 0x{:x}", ip);
+                        SPDLOG_INFO("[FSceneView] Found {} references to potential FSceneView constructor at 0x{:x}", ref.refcount, translucent_function);
+
                         is_correct_function = true;
+                        correct_functions.push_back(ref);
                         return utility::ExhaustionResult::BREAK;
                     }
                 } catch(...) {
@@ -135,9 +158,18 @@ std::optional<uintptr_t> FSceneView::get_constructor_address() {
             });
 
             if (is_correct_function) {
-                SPDLOG_INFO("[FSceneView] Found FSceneView constructor at 0x{:x}", translucent_function);
-                return translucent_function;
+                SPDLOG_INFO("[FSceneView] Found potential FSceneView constructor at 0x{:x}", translucent_function);
             }
+        }
+
+        // The one with highest refs is the correct one. Or if there's only one correct_function, that's the one.
+        std::sort(correct_functions.begin(), correct_functions.end(), [](const FunctionRef& a, const FunctionRef& b) {
+            return a.refcount > b.refcount;
+        });
+
+        if (!correct_functions.empty()) {
+            SPDLOG_INFO("[FSceneView] Found FSceneView constructor at 0x{:x}", correct_functions[0].fn);
+            return correct_functions[0].fn;
         }
 
         SPDLOG_ERROR("[FSceneView] Failed to find FSceneView constructor");
