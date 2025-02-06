@@ -52,7 +52,13 @@ struct FRHITexture : FRHIResource {
     void* get_native_resource() const;
 };
 
-struct FRHITexture2D : FRHITexture {};
+struct FRHITexture2D : FRHITexture {
+    static void set_vtable(void* vtable);
+    static void* get_vtable();
+
+private:
+    static inline void* s_vtable{nullptr};
+};
 
 struct FTexture2DRHIRef {
     FTexture2DRHIRef() = default;
