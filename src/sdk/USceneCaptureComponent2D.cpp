@@ -72,4 +72,14 @@ bool* USceneCaptureComponent2D::get_use_custom_projection_matrix() const {
 
     return use_custom_projection_matrix_prop->get_data<bool>(this);
 }
+
+UTexture** USceneCaptureComponent2D::get_texture_target() const {
+    static const auto texture_target_prop = static_class()->find_property(L"TextureTarget");
+
+    if (texture_target_prop == nullptr) {
+        return nullptr;
+    }
+
+    return texture_target_prop->get_data<UTexture*>(this);
+}
 }
