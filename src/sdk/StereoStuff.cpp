@@ -192,3 +192,11 @@ void* FRHITexture::get_native_resource() const {
 
     return result;
 }
+
+void FRHITexture2D::set_vtable(void* vtable) {
+    FRHITexture2D::s_vtable = vtable;
+}
+
+void* FRHITexture2D::get_vtable() {
+    return FRHITexture2D::s_vtable;
+}
