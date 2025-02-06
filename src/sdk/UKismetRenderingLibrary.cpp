@@ -32,6 +32,8 @@ UTexture* UKismetRenderingLibrary::create_render_target_2d(sdk::UWorld* world, u
         } else {
             params.resize(ps);
         }
+
+        initialized_param_size = true;
     }
 
     static const auto world_context_object_prop = func->find_property(L"WorldContextObject");

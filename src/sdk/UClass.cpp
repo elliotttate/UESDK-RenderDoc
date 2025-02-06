@@ -25,7 +25,9 @@ UClass* UField::static_class() {
 }
 
 UClass* UStruct::static_class() {
-    return (UClass*)sdk::find_uobject(L"Class /Script/CoreUObject.Struct");
+    static auto new_struct_class = sdk::find_uobject<UClass>(L"Class /Script/CoreUObject.Struct");
+    static auto old_struct_class = sdk::find_uobject<UClass>(L"Class /Script/CoreUObject.struct");
+    return new_struct_class != nullptr ? new_struct_class : old_struct_class;
 }
 
 UClass* UClass::static_class() {
