@@ -758,4 +758,62 @@ void UObjectBase::call_function(const wchar_t* name, void* params) {
 
     process_event(func, params);
 }
+
+void UObjectBase::add_to_root() {
+    *(int32_t*)((uintptr_t)this + sdk::UObjectBase::get_object_flags_offset()) |= 0x80; // RF_RootSet
+
+    // Old UE fix
+    if (sdk::FUObjectArray::get_item_distance() <= sizeof(void*)) {
+        return;
+    }
+
+    auto object_item = sdk::FUObjectArray::get()->get_object(get_internal_index());
+
+    if (object_item == nullptr) {
+        return;
+    }
+
+    while (true) {
+        const auto initial_value = object_item->flags;
+
+        if (initial_value & (1 << 30)) {
+            break;
+        }
+
+        const auto new_value = initial_value | (1 << 30);
+
+        if (_InterlockedCompareExchange((volatile LONG*)&object_item->flags, (LONG)new_value, (LONG)initial_value) == initial_value) {
+            break;
+        }
+    }
+}
+
+void UObjectBase::remove_from_root() {
+    *(int32_t*)((uintptr_t)this + sdk::UObjectBase::get_object_flags_offset()) &= ~0x80; // RF_RootSet
+
+    // Old UE fix
+    if (sdk::FUObjectArray::get_item_distance() <= sizeof(void*)) {
+        return;
+    }
+
+    auto object_item = sdk::FUObjectArray::get()->get_object(get_internal_index());
+
+    if (object_item == nullptr) {
+        return;
+    }
+
+    while (true) {
+        const auto initial_value = object_item->flags;
+
+        if ((initial_value & (1 << 30)) == 0) {
+            break;
+        }
+
+        const auto new_value = initial_value & ~(1 << 30);
+
+        if (_InterlockedCompareExchange((volatile LONG*)&object_item->flags, (LONG)new_value, (LONG)initial_value) == initial_value) {
+            break;
+        }
+    }
+}
 }
