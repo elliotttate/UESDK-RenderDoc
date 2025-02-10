@@ -18,31 +18,48 @@ void FSceneViewInitOptionsBase::update_offsets(FSceneViewInitOptionsBase* option
         return;
     }
 
-    size_t count = 0;
-    uint32_t last_ptr_offset = 0;
-    for (uint32_t i = 0; i < 0x200; i += sizeof(void*)) try {
+    for (uint32_t i = sizeof(void*); i < 0x200; i += sizeof(void*)) try {
         const auto ptr = *(uintptr_t*)((uintptr_t)options + i);
 
         if (ptr == 0 || IsBadReadPtr((void*)ptr, sizeof(void*)) || (ptr & 1) != 0) {
             continue;
         }
 
-        // Second valid pointer is the scene state... usually.
-        // The pointer preceding it should be the view family.
-        if (count++ > 0) {
-            s_view_family_offset = last_ptr_offset;
-            s_scene_state_offset = i;
-            SPDLOG_INFO("[FSceneViewInitOptions] Found view family offset at {:x}", i - sizeof(void*));
-            SPDLOG_INFO("[FSceneViewInitOptions] Found scene state offset at {:x}", i);
+        const auto ptr_vtable = *(uintptr_t**)ptr;
 
-            if ((*s_scene_state_offset - last_ptr_offset) != sizeof(void*)) {
-                SPDLOG_WARN("[FSceneViewInitOptions] Scene state offset is not sizeof(void*) away from view family offset, this is unusual");
-            }
-
-            break;
+        // Vtable should be valid
+        if (ptr_vtable == nullptr || IsBadReadPtr((void*)ptr_vtable, sizeof(void*)) || !utility::get_module_within((void*)ptr_vtable)) {
+            continue;
         }
 
-        last_ptr_offset = i;
+        // First function pointer in the vtable should be valid
+        if (ptr_vtable[0] == 0 || IsBadReadPtr((void*)ptr_vtable[0], sizeof(void*)) || !utility::get_module_within((void*)ptr_vtable[0])) {
+            continue;
+        }
+
+        const auto prev_ptr = *(uintptr_t*)((uintptr_t)options + i - sizeof(void*));
+
+        if (prev_ptr == 0 || IsBadReadPtr((void*)prev_ptr, sizeof(void*)) || (prev_ptr & 1) != 0) {
+            continue;
+        }
+
+        const auto prev_ptr_vtable = *(uintptr_t*)prev_ptr;
+        bool prev_ptr_is_scene_view_family = false;
+
+        // The previous pointer inside the pointer should NOT point to a valid vtable
+        if (prev_ptr_vtable == 0 || IsBadReadPtr((void*)prev_ptr_vtable, sizeof(void*)) || !utility::get_module_within((void*)prev_ptr_vtable)) {
+            prev_ptr_is_scene_view_family = true;
+        }
+
+        // Second valid pointer is the scene state... usually.
+        // The pointer preceding it should be the view family.
+        if (prev_ptr_is_scene_view_family) {
+            s_view_family_offset = i - (uint32_t)sizeof(void*);
+            s_scene_state_offset = i;
+            SPDLOG_INFO("[FSceneViewInitOptions] Found view family offset at {:x}", *s_view_family_offset);
+            SPDLOG_INFO("[FSceneViewInitOptions] Found scene state offset at {:x}", *s_scene_state_offset);
+            break;
+        }
     } catch(...) {
 
     }
