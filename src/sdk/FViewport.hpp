@@ -3,12 +3,14 @@
 #include <cstdint>
 #include <optional>
 
+#include "FRenderTarget.hpp"
+
 namespace sdk {
 class FCanvas;
 }
 
 namespace sdk {
-class FViewport {
+class FViewport : public FRenderTarget {
 public:
     static std::optional<size_t> get_debug_canvas_index();
     static std::optional<size_t> get_viewport_size_xy_index();
