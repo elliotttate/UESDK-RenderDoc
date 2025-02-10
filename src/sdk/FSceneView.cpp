@@ -3,6 +3,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include <Windows.h>
+
 #include <utility/Scan.hpp>
 #include <utility/Module.hpp>
 
@@ -11,6 +13,47 @@
 #include "FSceneView.hpp"
 
 namespace sdk {
+void FSceneViewInitOptionsBase::update_offsets(FSceneViewInitOptionsBase* options) {
+    if (s_attempted_update || options == nullptr) {
+        return;
+    }
+
+    size_t count = 0;
+    uint32_t last_ptr_offset = 0;
+    for (uint32_t i = 0; i < 0x200; i += sizeof(void*)) try {
+        const auto ptr = *(uintptr_t*)((uintptr_t)options + i);
+
+        if (ptr == 0 || IsBadReadPtr((void*)ptr, sizeof(void*)) || (ptr & 1) != 0) {
+            continue;
+        }
+
+        // Second valid pointer is the scene state... usually.
+        // The pointer preceding it should be the view family.
+        if (count++ > 0) {
+            s_view_family_offset = last_ptr_offset;
+            s_scene_state_offset = i;
+            SPDLOG_INFO("[FSceneViewInitOptions] Found view family offset at {:x}", i - sizeof(void*));
+            SPDLOG_INFO("[FSceneViewInitOptions] Found scene state offset at {:x}", i);
+
+            if ((*s_scene_state_offset - last_ptr_offset) != sizeof(void*)) {
+                SPDLOG_WARN("[FSceneViewInitOptions] Scene state offset is not sizeof(void*) away from view family offset, this is unusual");
+            }
+
+            break;
+        }
+
+        last_ptr_offset = i;
+    } catch(...) {
+
+    }
+
+    s_stereo_pass_offset = *s_scene_state_offset + 0x50; // Usually true. If not, weird engine changes have been made.
+
+    SPDLOG_INFO("[FSceneViewInitOptions] Found stereo pass offset at {:x}", *s_stereo_pass_offset);
+
+    s_attempted_update = true;
+}
+
 void FSceneView::constructor(const FSceneViewInitOptions* options) {
     const auto fn_addr = get_constructor_address();
 
