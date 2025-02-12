@@ -318,8 +318,3 @@ struct TArray {
 struct FSceneViewExtensions {
     TArray<TWeakPtr<ISceneViewExtension>> extensions;
 };
-
-struct FSceneViewFamily {
-    TArray<sdk::FSceneView*> views{};
-    char padding[0x100];
-};

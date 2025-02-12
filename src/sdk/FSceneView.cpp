@@ -18,7 +18,12 @@ void FSceneViewInitOptionsBase::update_offsets(FSceneViewInitOptionsBase* option
         return;
     }
 
-    for (uint32_t i = sizeof(void*); i < 0x200; i += sizeof(void*)) try {
+    s_attempted_update = true;
+    std::optional<uint32_t> first_valid_sequential_vtable_offset{};
+
+    // Let's start at 0x80 to skip past the 2 matrices at the start, to reduce false positives.
+    // As far back as 4.8 this heuristic holds true as far as I can tell.
+    for (uint32_t i = 0x80; i < 0x200; i += sizeof(void*)) try {
         const auto ptr = *(uintptr_t*)((uintptr_t)options + i);
 
         if (ptr == 0 || IsBadReadPtr((void*)ptr, sizeof(void*)) || (ptr & 1) != 0) {
@@ -37,38 +42,58 @@ void FSceneViewInitOptionsBase::update_offsets(FSceneViewInitOptionsBase* option
             continue;
         }
 
+        SPDLOG_INFO("[FSceneViewInitOptions] Spotted a valid vtable at offset {:x}", i);
+
         const auto prev_ptr = *(uintptr_t*)((uintptr_t)options + i - sizeof(void*));
 
         if (prev_ptr == 0 || IsBadReadPtr((void*)prev_ptr, sizeof(void*)) || (prev_ptr & 1) != 0) {
             continue;
         }
 
-        const auto prev_ptr_vtable = *(uintptr_t*)prev_ptr;
-        bool prev_ptr_is_scene_view_family = false;
-
-        // The previous pointer inside the pointer should NOT point to a valid vtable
-        if (prev_ptr_vtable == 0 || IsBadReadPtr((void*)prev_ptr_vtable, sizeof(void*)) || !utility::get_module_within((void*)prev_ptr_vtable)) {
-            prev_ptr_is_scene_view_family = true;
-        }
+        const auto prev_ptr_vtable = *(uintptr_t**)prev_ptr;
+        const auto prev_ptr_vtable_is_valid = prev_ptr_vtable != nullptr && !IsBadReadPtr(prev_ptr_vtable, sizeof(void*)) && utility::get_module_within(prev_ptr_vtable);
+        const auto prev_ptr_fn = prev_ptr_vtable_is_valid ? prev_ptr_vtable[0] : 0;
+        const auto prev_ptr_fn_is_valid = prev_ptr_fn != 0 && !IsBadReadPtr((void*)prev_ptr_fn, sizeof(void*)) && utility::get_module_within((void*)prev_ptr_fn);
+        const bool prev_ptr_is_scene_view_family_ue4 = !prev_ptr_vtable_is_valid || !prev_ptr_fn_is_valid;
 
         // Second valid pointer is the scene state... usually.
         // The pointer preceding it should be the view family.
-        if (prev_ptr_is_scene_view_family) {
+        if (prev_ptr_is_scene_view_family_ue4) {
             s_view_family_offset = i - (uint32_t)sizeof(void*);
             s_scene_state_offset = i;
             SPDLOG_INFO("[FSceneViewInitOptions] Found view family offset at {:x}", *s_view_family_offset);
             SPDLOG_INFO("[FSceneViewInitOptions] Found scene state offset at {:x}", *s_scene_state_offset);
             break;
         }
+
+
+        // If we haven't found the view family offset yet, we can use the first valid vtable offset as a fallback.
+        if (!first_valid_sequential_vtable_offset) {
+            first_valid_sequential_vtable_offset = i;
+        }
     } catch(...) {
 
     }
 
-    s_stereo_pass_offset = *s_scene_state_offset + 0x50; // Usually true. If not, weird engine changes have been made.
+    if (!s_view_family_offset || !s_scene_state_offset) {
+        SPDLOG_ERROR("[FSceneViewInitOptions] Failed to find offsets for FSceneViewInitOptions, attempting to fallback to UE5 offsets");
+
+        if (first_valid_sequential_vtable_offset) {
+            // On UE5, the FSceneViewFamily has a virtual destructor instead of a normal one.
+            SPDLOG_INFO("[FSceneViewInitOptions] Attempting to use fallback offset at {:x}", *first_valid_sequential_vtable_offset);
+            s_view_family_offset = *first_valid_sequential_vtable_offset - (uint32_t)sizeof(void*);
+            s_scene_state_offset = *first_valid_sequential_vtable_offset;
+        } else {
+            SPDLOG_ERROR("[FSceneViewInitOptions] Failed to find fallback offsets for FSceneViewInitOptions");
+            return;
+        }
+    }
+
+    //s_stereo_pass_offset = *s_scene_state_offset + 0x50; // Usually true. If not, weird engine changes have been made.
+    s_stereo_pass_offset = *s_view_family_offset + (uint32_t)(offsetof(FSceneViewInitOptionsUE4, stereo_pass) - offsetof(FSceneViewInitOptionsUE4, family));
+    static_assert((offsetof(FSceneViewInitOptionsUE4, stereo_pass) - offsetof(FSceneViewInitOptionsUE4, family) == 0x58), "FSceneViewInitOptionsUE4 stereo_pass offset is not 0x58");
 
     SPDLOG_INFO("[FSceneViewInitOptions] Found stereo pass offset at {:x}", *s_stereo_pass_offset);
-
-    s_attempted_update = true;
 }
 
 void FSceneView::constructor(const FSceneViewInitOptions* options) {
