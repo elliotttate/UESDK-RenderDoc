@@ -21,7 +21,9 @@ void FSceneViewInitOptionsBase::update_offsets(FSceneViewInitOptionsBase* option
     s_attempted_update = true;
     std::optional<uint32_t> first_valid_sequential_vtable_offset{};
 
-    for (uint32_t i = sizeof(void*); i < 0x200; i += sizeof(void*)) try {
+    // Let's start at 0x80 to skip past the 2 matrices at the start, to reduce false positives.
+    // As far back as 4.8 this heuristic holds true as far as I can tell.
+    for (uint32_t i = 0x80; i < 0x200; i += sizeof(void*)) try {
         const auto ptr = *(uintptr_t*)((uintptr_t)options + i);
 
         if (ptr == 0 || IsBadReadPtr((void*)ptr, sizeof(void*)) || (ptr & 1) != 0) {
