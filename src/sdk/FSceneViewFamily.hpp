@@ -60,6 +60,7 @@ public:
 
 protected:
     static inline bool s_attempted_update{false};
+    static inline bool s_attempted_update_with_rt{false};
     static inline std::optional<uintptr_t> s_vtable_ptr{};
     static inline std::optional<bool> s_has_vtable{};
     static inline std::optional<uint32_t> s_views_offset{};

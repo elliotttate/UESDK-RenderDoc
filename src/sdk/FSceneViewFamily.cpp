@@ -6,7 +6,15 @@
 
 namespace sdk {
 bool FSceneViewFamily::update_offsets(FSceneViewFamily* view_family, sdk::FRenderTarget* rt_in_family) try {
-    if (s_attempted_update || view_family == nullptr) {
+    if (rt_in_family == nullptr) {
+        if (s_attempted_update) {
+            return true;
+        }
+    } else if (s_attempted_update_with_rt) {
+        return true;
+    }
+
+    if (view_family == nullptr) {
         return false;
     }
 
@@ -96,6 +104,7 @@ bool FSceneViewFamily::update_offsets(FSceneViewFamily* view_family, sdk::FRende
     };
 
     if (rt_in_family != nullptr) {
+        s_attempted_update_with_rt = true;
         const auto rt_ptr = utility::scan_ptr((uintptr_t)view_family, 0x100, (uintptr_t)rt_in_family);
 
         if (rt_ptr) {
