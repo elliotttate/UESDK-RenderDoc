@@ -27,6 +27,23 @@ bool FScene::update_offsets(FScene* scene) {
     s_vtable = *(uintptr_t*)scene;
     SPDLOG_INFO("[FScene] Vtable: 0x{:x}", *s_vtable);
 
+    std::optional<uint32_t> last_potential{};
+    std::optional<INSTRUX> last_potential_instr{};
+
+    auto assign_frame_count = [&](std::optional<uint32_t> potential, std::optional<INSTRUX>& potential_instr) {
+        if (potential.has_value() && potential_instr.has_value()) {
+            s_start_frame_vtable_index = *potential - 1; // USUALLY.
+            s_increment_frame_count_vtable_index = *potential;
+            s_get_frame_count_vtable_index = *potential + 1; // USUALLY.
+            s_frame_count_offset = (uint32_t)potential_instr->Operands[0].Info.Memory.Disp;
+
+            SPDLOG_INFO("[FScene] Found start frame vtable index at {}", *s_start_frame_vtable_index);
+            SPDLOG_INFO("[FScene] Found increment frame count vtable index at {}", *s_increment_frame_count_vtable_index);
+            SPDLOG_INFO("[FScene] Found get frame count vtable index at {}", *s_get_frame_count_vtable_index);
+            SPDLOG_INFO("[FScene] Found frame count offset at {:x}", *s_frame_count_offset);
+        }
+    };
+
     for (uint32_t i = 1; i < 200; ++i) try {
         if (s_increment_frame_count_vtable_index.has_value()) {
             break;
@@ -59,6 +76,10 @@ bool FScene::update_offsets(FScene* scene) {
                 return utility::ExhaustionResult::CONTINUE;
             }
 
+            if (ctx.instrux.HasLock) {
+                return utility::ExhaustionResult::CONTINUE; // We're not looking for atomic increments
+            }
+
             auto& instr = ctx.instrux;
 
             SPDLOG_INFO("Found INC at {:x} ({}): Type={}, HasBase={}, Base={}, HasDisp={}, Disp={:x}",
@@ -84,25 +105,26 @@ bool FScene::update_offsets(FScene* scene) {
                 SPDLOG_INFO("[FScene] Found a potential increment frame count instruction at 0x{:x}, index {}", ctx.addr, i);
                 potential = i;
                 potential_instr = instr;
+
+                last_potential = potential;
+                last_potential_instr = potential_instr;
             }
 
             return utility::ExhaustionResult::CONTINUE; // Continue to count instructions
         });
 
         if (potential.has_value() && distance_from_ret <= 10) {
-            s_start_frame_vtable_index = *potential - 1; // USUALLY.
-            s_increment_frame_count_vtable_index = *potential;
-            s_get_frame_count_vtable_index = *potential + 1; // USUALLY.
-            s_frame_count_offset = (uint32_t)potential_instr->Operands[0].Info.Memory.Disp;
-
-            SPDLOG_INFO("[FScene] Found start frame vtable index at {}", *s_start_frame_vtable_index);
-            SPDLOG_INFO("[FScene] Found increment frame count vtable index at {}", *s_increment_frame_count_vtable_index);
-            SPDLOG_INFO("[FScene] Found get frame count vtable index at {}", *s_get_frame_count_vtable_index);
-            SPDLOG_INFO("[FScene] Found frame count offset at {:x}", *s_frame_count_offset);
+            assign_frame_count(potential, potential_instr);
             break;
         }
     } catch(...) {
 
+    }
+
+    // Some games modify IncrementFrameNumber so we can just assume that the last
+    // potential is the correct one.
+    if (!s_increment_frame_count_vtable_index.has_value()) {
+        assign_frame_count(last_potential, last_potential_instr);
     }
 
     if (!s_increment_frame_count_vtable_index.has_value()) {
