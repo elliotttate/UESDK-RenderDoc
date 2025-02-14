@@ -76,28 +76,35 @@ bool FSceneViewFamily::update_offsets(FSceneViewFamily* view_family, sdk::FRende
         SPDLOG_INFO("[FSceneViewFamily] Failed to find views offset, defaulting to 0x{:x}", *s_views_offset);
     }
 
-    auto find_rt_from_first_valid_ptr = [&]() {
-        SPDLOG_ERROR("[FSceneViewFamily] Failed to find render target offset, defaulting to first valid pointer");
-        const auto start_offset = *s_views_offset + (uint32_t)sizeof(sdk::TArray<FSceneView*>*);
+    auto look_for_next_valid_vtable_object = [&](uint32_t start_offset, uint32_t max_offset, std::string_view debug_name) -> std::optional<uint32_t> {
+        for (uint32_t i = start_offset; i < max_offset; i += sizeof(void*)) try {
+            const auto potential_obj = *(void**)((uintptr_t)view_family + i);
+            const auto potential_obj_is_valid = potential_obj != nullptr && !IsBadReadPtr(potential_obj, sizeof(void*));
+            const auto potential_obj_vtable = potential_obj_is_valid ? *(uintptr_t**)potential_obj : nullptr;
+            const auto potential_obj_vtable_is_valid = potential_obj_vtable != nullptr && !IsBadReadPtr(potential_obj_vtable, sizeof(void*)) && utility::get_module_within(potential_obj_vtable).has_value();
+            const auto potential_obj_vtable_first_fn = potential_obj_vtable_is_valid ? potential_obj_vtable[0] : 0;
+            const auto potential_obj_vtable_first_fn_is_valid = potential_obj_vtable_first_fn != 0 && !IsBadReadPtr((void*)potential_obj_vtable_first_fn, sizeof(void*)) && utility::get_module_within((void*)potential_obj_vtable_first_fn).has_value();
 
-        for (uint32_t i = start_offset; i < 0x100; i += sizeof(void*)) try {
-            const auto potential_rt = *(FRenderTarget**)((uintptr_t)view_family + i);
-            const auto potential_rt_is_valid = potential_rt != nullptr && !IsBadReadPtr(potential_rt, sizeof(void*));
-            const auto potential_rt_vtable = potential_rt_is_valid ? *(uintptr_t**)potential_rt : nullptr;
-            const auto potential_rt_vtable_is_valid = potential_rt_vtable != nullptr && !IsBadReadPtr(potential_rt_vtable, sizeof(void*)) && utility::get_module_within(potential_rt_vtable).has_value();
-            const auto potential_rt_vtable_first_fn = potential_rt_vtable_is_valid ? potential_rt_vtable[0] : 0;
-            const auto potential_rt_vtable_first_fn_is_valid = potential_rt_vtable_first_fn != 0 && !IsBadReadPtr((void*)potential_rt_vtable_first_fn, sizeof(void*)) && utility::get_module_within((void*)potential_rt_vtable_first_fn).has_value();
-
-            if (potential_rt_is_valid && potential_rt_vtable_is_valid && potential_rt_vtable_first_fn_is_valid) {
-                s_render_target_offset = i;
-                SPDLOG_INFO("[FSceneViewFamily] Found render target offset at 0x{:x}", *s_render_target_offset);
-                break;
+            if (potential_obj_is_valid && potential_obj_vtable_is_valid && potential_obj_vtable_first_fn_is_valid) {
+                SPDLOG_INFO("[FSceneViewFamily] Found {} at 0x{:x} (vtable {:x})", debug_name, i, (uintptr_t)potential_obj_vtable);
+                return i;
             }
         } catch(...) {
 
         }
 
-        if (!s_render_target_offset) {
+        return std::nullopt;
+    };
+
+    auto find_rt_from_first_valid_ptr = [&]() {
+        SPDLOG_ERROR("[FSceneViewFamily] Failed to find render target offset, defaulting to first valid pointer");
+        const auto start_offset = *s_views_offset + (uint32_t)sizeof(sdk::TArray<FSceneView*>*);
+
+        s_render_target_offset = look_for_next_valid_vtable_object(start_offset, 0x100, "render target");
+
+        if (s_render_target_offset) {
+            SPDLOG_INFO("[FSceneViewFamily] Found render target offset at 0x{:x}", *s_render_target_offset);
+        } else {
             SPDLOG_WARN("[FSceneViewFamily] Failed to find render target offset, defaulting to 0x{:x}", start_offset);
             s_render_target_offset = start_offset;
         }
@@ -121,6 +128,21 @@ bool FSceneViewFamily::update_offsets(FSceneViewFamily* view_family, sdk::FRende
         s_render_target_offset = *s_views_offset + (uint32_t)sizeof(sdk::TArray<sdk::FSceneView*>*) + (uint32_t)sizeof(void*);
         SPDLOG_WARN("[FSceneViewFamily] Could not find render target offset, defaulting to 0x{:x}", *s_render_target_offset);
     }
+
+    auto find_scene_after_render_target = [&]() {
+        const auto start_offset = *s_render_target_offset + (uint32_t)sizeof(FRenderTarget*);
+
+        s_scene_interface_offset = look_for_next_valid_vtable_object(start_offset, 0x100, "scene interface");
+
+        if (s_scene_interface_offset) {
+            SPDLOG_INFO("[FSceneViewFamily] Found scene interface offset at 0x{:x}", *s_scene_interface_offset);
+        } else {
+            SPDLOG_WARN("[FSceneViewFamily] Failed to find scene interface offset, defaulting to 0x{:x}", start_offset);
+            s_scene_interface_offset = start_offset;
+        }
+    };
+
+    find_scene_after_render_target();
 
     return true;
 } catch(...) {
