@@ -5,9 +5,12 @@
 
 #include "TArray.hpp"
 
+#include "FScene.hpp"
+
 namespace sdk {
 class FRenderTarget;
 class FSceneView;
+class FSceneInterface;
 
 class FSceneViewFamily {
 public:
@@ -58,6 +61,14 @@ public:
         return *(uint32_t*)((uintptr_t)this + *s_frame_count_offset);
     }
 
+    FSceneInterface* get_scene_interface() const {
+        if (!s_scene_interface_offset.has_value()) {
+            return nullptr;
+        }
+
+        return *(FSceneInterface**)((uintptr_t)this + *s_scene_interface_offset);
+    }
+
 protected:
     static inline bool s_attempted_update{false};
     static inline bool s_attempted_update_with_rt{false};
@@ -66,5 +77,6 @@ protected:
     static inline std::optional<uint32_t> s_views_offset{};
     static inline std::optional<uint32_t> s_render_target_offset{};
     static inline std::optional<uint32_t> s_frame_count_offset{};
+    static inline std::optional<uint32_t> s_scene_interface_offset{};
 };
 }
