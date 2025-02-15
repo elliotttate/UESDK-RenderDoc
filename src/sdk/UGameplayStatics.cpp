@@ -111,6 +111,21 @@ AActor* UGameplayStatics::begin_deferred_actor_spawn_from_class(UObject* world_c
 
     params.insert(params.end(), (uint8_t*)&owner, (uint8_t*)&owner + sizeof(void*));
 
+    static const auto transform_scale_method_prop = func->find_property(L"TransformScaleMethod");
+
+    if (transform_scale_method_prop != nullptr) {
+        if (params.size() < transform_scale_method_prop->get_offset()) {
+            params.insert(params.end(), transform_scale_method_prop->get_offset() - params.size(), 0);
+        }
+        
+        params.insert(params.end(), 1, 0);
+    }
+
+    // Align up to 8 bytes if necessary
+    if (params.size() % sizeof(void*) != 0) {
+        params.insert(params.end(), sizeof(void*) - (params.size() % sizeof(void*)), 0);
+    }
+
     const auto result_offset = params.size();
     params.insert(params.end(), sizeof(void*), 0);
 
@@ -141,6 +156,16 @@ AActor* UGameplayStatics::finish_spawning_actor(AActor* actor, const glm::vec3& 
 
     const auto transform = sdk::ScriptTransform::create_dynamic_struct(location, glm::vec4{0.0f, 0.0f, 0.0f, 1.0f}, glm::vec3{1.0f, 1.0f, 1.0f});
     params.insert(params.end(), transform.begin(), transform.end());
+
+    static const auto transform_scale_method_prop = func->find_property(L"TransformScaleMethod");
+
+    if (transform_scale_method_prop != nullptr) {
+        if (params.size() < transform_scale_method_prop->get_offset()) {
+            params.insert(params.end(), transform_scale_method_prop->get_offset() - params.size(), 0);
+        }
+
+        params.insert(params.end(), 1, 0);
+    }
 
     // Align up to 8 bytes if necessary
     if (params.size() % sizeof(void*) != 0) {

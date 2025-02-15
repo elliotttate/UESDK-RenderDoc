@@ -53,6 +53,8 @@ bool FRenderTarget::update_get_display_gamma_index(const FRenderTarget* rt) {
 // The only reason I'm doing this instead of using index 1
 // is because on pre-compiled builds of UE5, the index is not 1 for some reason, it's 2.
 // Or there are some compiler shenanigans going on, I'm not sure.
+// Also, this function in particular is meant to be called on the base FRenderTarget,
+// not overrides.
 bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* rt) {
     if (s_get_render_target_texture_index) {
         return true;
