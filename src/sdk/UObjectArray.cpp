@@ -397,6 +397,102 @@ FUObjectArray* FUObjectArray::get() try {
             SPDLOG_ERROR("[FUObjectArray::get] Failed to update offsets");
         }
 
+        // Check if we have the chunk size right...
+        // For SOME reason UE 4.20 has 65 * 1024 instead of 64 * 1024 as the chunk size. What the hell?
+        bool resolved_chunk_size = false;
+        bool has_correct_internal_index_offset = true;
+        bool all_match = s_is_chunked;
+
+        // Double check on the first 1024 objects (chunk multiple) to make sure that the internal index is correct
+        // So we can do our chunk size calculation
+        for (auto i = 0; i < 1024; ++i) try {
+            const auto item = result->get_object(i);
+
+            if (item == nullptr) {
+                continue;
+            }
+
+            const auto obj = item->object;
+
+            if (obj == nullptr) {
+                continue;
+            }
+
+            if (obj->get_internal_index() != i) {
+                has_correct_internal_index_offset = false;
+                SPDLOG_WARN("[FUObjectArray::get] Object at index {} does not have the correct internal index, cannot determine chunk size", i);
+                break;
+            }
+        } catch(...) {
+            SPDLOG_ERROR("[FUObjectArray::get] Failed to determine internal index offset");
+            has_correct_internal_index_offset = false;
+            all_match = false;
+            break;
+        }
+
+        if (has_correct_internal_index_offset) {
+            SPDLOG_INFO("[FUObjectArray::get] UObject::InternalIndex offset is correct");
+        }
+
+        if (s_is_chunked && has_correct_internal_index_offset) try {
+            for (auto i = 0; i < result->get_object_count(); ++i) {
+                const auto item = result->get_object(i);
+
+                if (item == nullptr) {
+                    continue;
+                }
+
+                const auto obj = item->object;
+
+                if (obj == nullptr) {
+                    continue;
+                }
+
+                const auto obj_internal_index = obj->get_internal_index();
+                const auto object_at_index = result->get_object(obj_internal_index);
+
+                if (object_at_index == nullptr) {
+                    continue;
+                }
+
+                if (object_at_index->object != obj) {
+                    all_match = false;
+
+                    SPDLOG_ERROR("[FUObjectArray::get] Object at index {} does not match object's internal index {}", i, obj_internal_index);
+                    s_uses_different_chunk_size = true;
+                    resolved_chunk_size = false; // If we end up coming here again
+                    for (size_t j = 1; j <= 128; j++) try {
+                        s_custom_objects_per_chunk = j * 1024;
+                        const auto new_object_at_index = result->get_object(obj_internal_index);
+
+                        if (new_object_at_index == nullptr) {
+                            continue;
+                        }
+
+                        if (new_object_at_index->object == obj) {
+                            SPDLOG_INFO("[FUObjectArray::get] Found potential chunk size {} ({}), validating...", j * 1024, j);
+                            resolved_chunk_size = true;
+                            break;
+                        }
+                    } catch(...) {
+                    }
+                }
+            }
+        } catch(...) {
+            SPDLOG_ERROR("[FUObjectArray::get] Exception occurred, failed to determine chunk size");
+            resolved_chunk_size = false;
+            all_match = false;
+        }
+
+        if (!resolved_chunk_size && s_is_chunked) {
+            // Set it back to the default
+            SPDLOG_WARN("[FUObjectArray::get] Failed to determine chunk size, defaulting to 64 * 1024");
+            s_custom_objects_per_chunk = OBJECTS_PER_CHUNK;
+            s_uses_different_chunk_size = false;
+        } else if (resolved_chunk_size || all_match) { // Either a custom or default chunk size
+            SPDLOG_INFO("[FUObjectArray::get] Successfully validated chunk size: {} ({} * 1024)", s_custom_objects_per_chunk, s_custom_objects_per_chunk / 1024);
+        }
+
         return result;
     }();
 
