@@ -70,8 +70,8 @@ struct FUObjectArray {
         }
 
         if (s_is_chunked) {
-            const auto chunk_index = index / OBJECTS_PER_CHUNK;
-            const auto chunk_offset = index % OBJECTS_PER_CHUNK;
+            const auto chunk_index = index / s_custom_objects_per_chunk;
+            const auto chunk_offset = index % s_custom_objects_per_chunk;
             const auto chunk = *(void**)((uintptr_t)get_objects_ptr() + (chunk_index * sizeof(void*)));
 
             if (chunk == nullptr) {
@@ -106,6 +106,8 @@ private:
 
     static inline bool s_is_chunked{false};
     static inline bool s_is_inlined_array{false};
+    static inline bool s_uses_different_chunk_size{false};
+    static inline uint32_t s_custom_objects_per_chunk{OBJECTS_PER_CHUNK};
     static inline int32_t s_item_distance{sizeof(FUObjectItem)}; // bruteforced later for older versions
 };
 }

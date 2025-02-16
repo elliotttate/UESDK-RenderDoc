@@ -816,4 +816,18 @@ void UObjectBase::remove_from_root() {
         }
     }
 }
+
+bool UObjectBase::is_pending_kill_or_unreachable() const {
+    if (sdk::FUObjectArray::get_item_distance() <= sizeof(void*)) {
+        return false;
+    }
+
+    auto object_item = sdk::FUObjectArray::get()->get_object(get_internal_index());
+
+    if (object_item == nullptr || object_item->object != this) {
+        return true;
+    }
+
+    return (object_item->flags & (1 << 29)) != 0;
+}
 }
