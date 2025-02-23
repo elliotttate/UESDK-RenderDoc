@@ -264,6 +264,7 @@ set(uesdk_SOURCES
 	"src/sdk/UObjectArray.hpp"
 	"src/sdk/UObjectBase.hpp"
 	"src/sdk/UObjectHashTables.hpp"
+	"src/sdk/UObjectReference.hpp"
 	"src/sdk/UPrimitiveComponent.hpp"
 	"src/sdk/UProperty.hpp"
 	"src/sdk/USceneCaptureComponent2D.hpp"

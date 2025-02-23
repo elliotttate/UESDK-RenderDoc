@@ -1,5 +1,7 @@
 #pragma once
 
+#include <type_traits>
+
 #include "UObjectBase.hpp"
 
 #include "nlohmann/json.hpp"
@@ -36,4 +38,7 @@ public:
     nlohmann::json to_json(const std::vector<std::wstring>& properties = {}) const;
     void from_json(const nlohmann::json& j);
 };
+
+template<typename T>
+concept UObjectDerived = std::is_base_of_v<UObject, T>;
 }
