@@ -9,6 +9,7 @@
 #include <tracy/Tracy.hpp>
 
 #include "EngineModule.hpp"
+#include "UEngine.hpp"
 
 #include "UGameViewportClient.hpp"
 
@@ -132,5 +133,63 @@ std::optional<uintptr_t> UGameViewportClient::get_draw_function() {
     }();
 
     return result;
+}
+
+void UGameViewportClient::exec(std::wstring_view command) {
+    auto engine = UEngine::get();
+
+    if (engine == nullptr) {
+        return;
+    }
+
+    exec(engine->get_world(), command);
+}
+
+void UGameViewportClient::exec(UWorld* world, std::wstring_view command) {
+    VPOutputDevice output_device{};
+
+    exec(world, command, &output_device);
+}
+
+void UGameViewportClient::exec(UWorld* world, std::wstring_view command, void* output_device) {
+    static size_t exec_interface_offset = sizeof(void*); // It's almost certainly never the first vtable.
+    static const auto index = [this]() -> std::optional<uint32_t> {
+        SPDLOG_INFO("[UGameViewportClient] Searching for UGameViewportClient::Exec function...");
+
+        const auto vpc = this;
+
+        for (; exec_interface_offset <= 0x100; exec_interface_offset += sizeof(void*)) {
+            const auto vpc_vtable = *(uintptr_t**)((uintptr_t)vpc + exec_interface_offset);
+
+            if (vpc_vtable == nullptr || IsBadReadPtr(vpc_vtable, 50 * sizeof(void*))) {
+                continue;
+            }
+
+            for (auto i = 0; i < 50; ++i) {
+                const auto fn = vpc_vtable[i];
+
+                if ((void*)fn == nullptr || IsBadReadPtr((void*)fn, sizeof(void*))) {
+                    continue;
+                }
+
+                if (utility::find_string_reference_in_path(fn, L"SETRES")) {
+                    SPDLOG_INFO("[UGameViewportClient] Found UGameViewportClient::Exec at index {} offset {:x}", i, exec_interface_offset);
+                    return i;
+                }
+            }
+        }
+
+        SPDLOG_ERROR("[UGameViewportClient] Failed to find UGameViewportClient::Exec function!");
+        return std::nullopt;
+    }();
+
+    if (!index) {
+        return;
+    }
+
+    const auto exec_interface = (uintptr_t)this + exec_interface_offset;
+    const auto fn = (void(*)(uintptr_t, UWorld*, const wchar_t*, void*))(*((uintptr_t**)exec_interface))[*index];
+
+    fn(exec_interface, world, command.data(), output_device);
 }
 }
