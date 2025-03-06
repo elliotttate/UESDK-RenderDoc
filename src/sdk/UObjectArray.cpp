@@ -29,21 +29,34 @@
 
 namespace sdk {
 UObjectBase* find_uobject(const std::wstring& full_name, bool cached) {
-    static std::unordered_map<std::wstring, UObjectBase*> cache{};
+    // Simpler version of UObjectReference because I haven't added
+    // internal verification for validity of the internal index and pending kill/unreachable
+    struct CachedObject {
+        UObjectBase* instance;
+        void* vtable;
+        int32_t array_index;
+    };
+
+    static std::unordered_map<std::wstring, std::unique_ptr<CachedObject>> cache{};
     static std::shared_mutex cache_mutex{};
-
-    if (cached) {
-        std::shared_lock _{cache_mutex};
-
-        if (auto it = cache.find(full_name); it != cache.end()) {
-            return it->second;
-        }
-    }
 
     const auto objs = FUObjectArray::get();
 
     if (objs == nullptr) {
         return nullptr;
+    }
+
+    if (cached) {
+        std::shared_lock _{cache_mutex};
+
+        if (auto it = cache.find(full_name); it != cache.end()) {
+            auto& cached = *it->second;
+            const auto item = objs->get_object(cached.array_index);
+
+            if (item != nullptr && item->object == cached.instance && *(void**)cached.instance == cached.vtable) {
+                return cached.instance;
+            }
+        }
     }
 
     for (auto i = 0; i < objs->get_object_count(); ++i) {
@@ -60,7 +73,11 @@ UObjectBase* find_uobject(const std::wstring& full_name, bool cached) {
 
         if (object->get_full_name() == full_name) {
             std::unique_lock _{cache_mutex};
-            cache[full_name] = object;
+            cache[full_name] = std::unique_ptr<CachedObject>(new CachedObject{
+                .instance = object, 
+                .vtable = *(void**)object, 
+                .array_index = i
+            });
 
             return object;
         }
