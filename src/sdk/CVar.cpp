@@ -307,9 +307,12 @@ std::optional<ConsoleVariableDataWrapper> find_cvar_data(std::wstring_view modul
 
     const auto result = sdk::resolve_cvar_from_address(*str_ref + 4, name.data(), stop_at_first_mov);
 
-    if (result) {
-        SPDLOG_INFO("Found {} at {:x}", utility::narrow(name.data()), (uintptr_t)*result);
+    if (!result) {
+        SPDLOG_ERROR("Failed to resolve {} address!", utility::narrow(name.data()));
+        return std::nullopt;
     }
+
+    SPDLOG_INFO("Found {} at {:x}", utility::narrow(name.data()), (uintptr_t)*result);
 
     return ConsoleVariableDataWrapper{*result, name.data()};
 }
@@ -360,10 +363,13 @@ IConsoleVariable** find_cvar(std::wstring_view module_name, std::wstring_view na
 
     auto result = sdk::resolve_cvar_from_address(*str_ref + 4, name.data(), stop_at_first_mov);
 
-    if (result) {
-        *result -= sizeof(void*);
-        SPDLOG_INFO("Found {} at {:x}", utility::narrow(name.data()), (uintptr_t)*result);
+    if (!result) {
+        SPDLOG_ERROR("Failed to resolve {} address!", utility::narrow(name.data()));
+        return nullptr;
     }
+
+    *result -= sizeof(void*);
+    SPDLOG_INFO("Found {} at {:x}", utility::narrow(name.data()), (uintptr_t)*result);
 
     return (IConsoleVariable**)*result;
 }
