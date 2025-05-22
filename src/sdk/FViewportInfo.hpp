@@ -14,6 +14,15 @@ struct IViewportRenderTargetProvider {
     virtual FSlateResource* get_viewport_render_target_texture() = 0;
 };
 
+// UE5.5+
+// TODO (?) maybe add analysis to get the GetViewportRenderTargetTexture index.
+struct ISlateViewport {
+	virtual ~ISlateViewport() {}
+	virtual void OnDrawViewport(...) = 0;
+	virtual void GetSize() = 0;
+	virtual FSlateResource* GetViewportRenderTargetTexture() const = 0;
+};
+
 class FViewportInfo {
 public:
     // The known_tex is used to bruteforce the offset for it.
