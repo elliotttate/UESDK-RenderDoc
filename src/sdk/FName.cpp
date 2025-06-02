@@ -457,9 +457,22 @@ std::optional<FName::ToStringFn> standard_find_to_string() {
 
         if (last_call_insn != previous_instructions.end()) {
             SPDLOG_INFO("FName::get_to_string: Examining InitNamePool call @ {:x}", last_call_insn->addr);
-            const auto called_fn = utility::resolve_displacement(last_call_insn->addr);
+            auto called_fn = utility::resolve_displacement(last_call_insn->addr);
+            bool has_byteprop = false;
 
-            SPDLOG_INFO("FName::get_to_string: InitNamePool call resolved to {:x}", *called_fn);
+            if (called_fn) {
+                SPDLOG_INFO("FName::get_to_string: InitNamePool call resolved to {:x}", *called_fn);
+                has_byteprop = utility::find_string_reference_in_path(*called_fn, "ByteProperty", false).has_value();
+
+                if (!has_byteprop) {
+                    const auto first_call = utility::find_mnemonic_in_path(*called_fn, 30, "CALL");
+
+                    if (first_call) {
+                        last_call_insn->addr = first_call->addr;
+                        called_fn = utility::resolve_displacement(first_call->addr);
+                    }
+                }
+            }
             
             // Why is this not a wide string?
             if (called_fn && utility::find_string_reference_in_path(*called_fn, "ByteProperty", false)) {
