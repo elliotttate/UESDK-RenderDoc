@@ -174,6 +174,32 @@ FMalloc* FMalloc::get() {
         }
 
         if (!s_malloc_index.has_value()) {
+            // Try again with debug strings
+            const auto module_within = utility::get_module_within(vtable);
+            const auto relevant_str = module_within ? utility::scan_string(*module_within, L"FMallocBinned2 alignment was too large for OS.") : std::nullopt;
+            const auto relevant_str2 = module_within ? utility::scan_string(*module_within, L"FMallocBinned2 Attempt to realloc an unrecognized block") : std::nullopt;
+
+            if (relevant_str && relevant_str2) {
+                for (auto i = 1; i < 30; ++i) {
+                    const auto fn = (uintptr_t)vtable[i];
+
+                    if (IsBadReadPtr((void*)fn, sizeof(void*))) {
+                        break;
+                    }
+
+                    // Looking for Malloc not Realloc
+                    if (utility::find_string_reference_in_path(fn, std::wstring_view{(const wchar_t*)*relevant_str}) &&
+                        !utility::find_string_reference_in_path(fn, std::wstring_view{(const wchar_t*)*relevant_str2}))
+                    {
+                        SPDLOG_INFO("[FMalloc::get] Found Malloc at index {} (debug string)", i);
+                        s_malloc_index = i;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!s_malloc_index.has_value()) {
             SPDLOG_ERROR("[FMalloc::get] Failed to find FMalloc::Malloc");
             return result;
         }
@@ -239,6 +265,28 @@ FMalloc* FMalloc::get() {
                 SPDLOG_INFO("[FMalloc::get] Found Free at index {}", i);
                 s_free_index = i;
                 break;
+            }
+        }
+
+        if (!s_free_index.has_value()) {
+            // Try again with debug strings
+            const auto module_within = utility::get_module_within(vtable);
+            const auto relevant_str = module_within ? utility::scan_string(*module_within, L"FMallocBinned2 Attempt to free an unrecognized block") : std::nullopt;
+
+            if (relevant_str) {
+                for (auto i = *s_realloc_index + 1; i < 30; ++i) {
+                    const auto fn = (uintptr_t)vtable[i];
+
+                    if (IsBadReadPtr((void*)fn, sizeof(void*))) {
+                        break;
+                    }
+
+                    if (utility::find_string_reference_in_path(fn, std::wstring_view{(const wchar_t*)*relevant_str})) {
+                        SPDLOG_INFO("[FMalloc::get] Found Free at index {} (debug string)", i);
+                        s_free_index = i;
+                        break;
+                    }
+                }
             }
         }
 
