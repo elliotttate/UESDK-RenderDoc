@@ -234,6 +234,23 @@ struct FWeakReferencer {
     struct FReferenceControllerBase {
         virtual void DestroyObject() {};
         virtual ~FReferenceControllerBase() {}
+        // padding because we don't know how big the vtable is
+        virtual void pad1() {}
+        virtual void pad2() {}
+        virtual void pad3() {}
+        virtual void pad4() {}
+        virtual void pad5() {}
+        virtual void pad6() {}
+        virtual void pad7() {}
+        virtual void pad8() {}
+        virtual void pad9() {}
+        virtual void pad10() {}
+        void operator delete(void* ptr) {
+            // just dont delete it and we wont crash
+            // apparently calling fmalloc->free just corrupts something horribly down the line
+            // maybe UE is causing a double free if we do that, or even a free of a new object that was
+            // allocated but is now at this address?
+        }
 
         int32_t shared_reference_count{1};
         int32_t weak_reference_count{1};
