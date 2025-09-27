@@ -21,8 +21,16 @@ std::optional<uintptr_t> locate_draw_window_renderthread_fn_alternate() {
             return std::nullopt;
         }
 
-        auto ref = utility::find_function_from_string_ref(module, L"SlateBatches", true);
+        // UE5.4
+        auto ref = utility::find_function_from_string_ref(module, L"UITargetRT", true);
 
+        // Generic UE5
+        if (!ref) {
+            SPDLOG_INFO("Failed to find UITargetRT, trying SlateBatches");
+            ref = utility::find_function_from_string_ref(module, L"SlateBatches", true);
+        }
+
+        // >= UE5.5
         if (!ref) {
             SPDLOG_INFO("Failed to find SlateBatches, trying SlateOutputTexture (>= UE 5.5)");
             ref = utility::find_function_from_string_ref(module, L"SlateOutputTexture", true);
