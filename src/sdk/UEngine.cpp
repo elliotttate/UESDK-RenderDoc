@@ -188,7 +188,20 @@ std::optional<uintptr_t> UEngine::get_emulatestereo_string_ref_address() {
                 const auto func = utility::find_virtual_function_start(*ref);
 
                 if (func) {
-                    return ref;
+                    // make sure func has < 1000 instructions
+                    size_t instruction_count = 0;
+                    utility::exhaustive_decode((uint8_t*)*func, 10000, [&](INSTRUX& ix, uintptr_t ip) -> utility::ExhaustionResult {
+                        instruction_count++;
+                        if (std::string_view{ix.Mnemonic}.starts_with("CALL")) {
+                            return utility::ExhaustionResult::STEP_OVER;
+                        }
+
+                        return utility::ExhaustionResult::CONTINUE;
+                    });
+
+                    if (instruction_count < 1000) {
+                        return ref;
+                    }
                 }
             }
         }
