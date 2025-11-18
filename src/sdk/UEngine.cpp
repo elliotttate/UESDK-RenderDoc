@@ -190,7 +190,7 @@ std::optional<uintptr_t> UEngine::get_emulatestereo_string_ref_address() {
 
                 if (func) {
                     if (!first_candidate) {
-                        first_candidate = *func;
+                        first_candidate = *ref;
                     }
 
                     // make sure func has < 1000 instructions
@@ -205,7 +205,7 @@ std::optional<uintptr_t> UEngine::get_emulatestereo_string_ref_address() {
                     });
 
                     if (instruction_count < 1000) {
-                        return func;
+                        return ref;
                     }
                 }
             }
