@@ -176,6 +176,7 @@ std::optional<uintptr_t> UEngine::get_emulatestereo_string_ref_address() {
 
         // String pooling is disabled so we need to do this.
         bool found = false;
+        std::optional<uintptr_t> first_candidate{};
         for (auto str = utility::scan_string(mod, L"emulatestereo"); str; str = utility::scan_string(*str + 1, (end - (*str + 1)) - 0x1000, L"emulatestereo")) {
             SPDLOG_INFO("On string at {:x}", (uintptr_t)*str);
 
@@ -188,6 +189,10 @@ std::optional<uintptr_t> UEngine::get_emulatestereo_string_ref_address() {
                 const auto func = utility::find_virtual_function_start(*ref);
 
                 if (func) {
+                    if (!first_candidate) {
+                        first_candidate = *func;
+                    }
+
                     // make sure func has < 1000 instructions
                     size_t instruction_count = 0;
                     utility::exhaustive_decode((uint8_t*)*func, 10000, [&](INSTRUX& ix, uintptr_t ip) -> utility::ExhaustionResult {
@@ -200,10 +205,15 @@ std::optional<uintptr_t> UEngine::get_emulatestereo_string_ref_address() {
                     });
 
                     if (instruction_count < 1000) {
-                        return ref;
+                        return func;
                     }
                 }
             }
+        }
+
+        if (first_candidate) {
+            SPDLOG_WARN("Falling back to first candidate at {:x}", (uintptr_t)*first_candidate);
+            return first_candidate;
         }
 
         SPDLOG_ERROR("Failed to find emulatestereo string reference!");
