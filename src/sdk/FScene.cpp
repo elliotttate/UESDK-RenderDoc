@@ -85,11 +85,11 @@ bool FScene::update_offsets(FScene* scene) {
             SPDLOG_INFO("Found INC at {:x} ({}): Type={}, HasBase={}, Base={}, HasDisp={}, Disp={:x}",
                 (uintptr_t)ctx.addr,
                 i,
-                instr.Operands[0].Type,
+                (uint32_t)instr.Operands[0].Type,
                 (bool)instr.Operands[0].Info.Memory.HasBase,
-                instr.Operands[0].Info.Memory.Base,
+                (uint32_t)instr.Operands[0].Info.Memory.Base,
                 (bool)instr.Operands[0].Info.Memory.HasDisp,
-                instr.Operands[0].Info.Memory.Disp
+                (uint32_t)instr.Operands[0].Info.Memory.Disp
             );
 
             // Check if we have an inc dword ptr [rcx + ?]

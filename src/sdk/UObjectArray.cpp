@@ -319,7 +319,7 @@ FUObjectArray* FUObjectArray::get() try {
                     }
 
                     if (!any_failed) {
-                        SPDLOG_INFO("GUObjectArray appears to be chunked");
+                        SPDLOG_INFO("GUObjectArray appears to be chunked [0x{:x}]", *displacement);
                         s_is_chunked = true;
                     } else {
                         SPDLOG_INFO("GUObjectArray appears to not be chunked (max_chunks: {}, num_chunks: {})", potential_max_chunks, potential_num_chunks);
