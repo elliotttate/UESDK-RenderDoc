@@ -172,7 +172,7 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
             // otherwise it's the wrong call. find the next call if it is.
             if (decoded_ref && !stop_at_first_mov) {
                 for (auto i = 0; i < decoded_ref->OperandsCount; ++i) {
-                    SPDLOG_INFO(" Operand type {}: {}", i, decoded_ref->Operands[i].Type);
+                    SPDLOG_INFO(" Operand type {}: {}", i, (uint32_t)decoded_ref->Operands[i].Type);
                 }
 
                 if (decoded_ref->OperandsCount == 0 || 
@@ -186,7 +186,7 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
                         const auto decoded_ref = utility::decode_one((uint8_t*)*raw_cvar_ref);
 
                         for (auto i = 0; i < decoded_ref->OperandsCount; ++i) {
-                            SPDLOG_INFO(" Operand type {}: {}", i, decoded_ref->Operands[i].Type);
+                            SPDLOG_INFO(" Operand type {}: {}", i, (uint32_t)decoded_ref->Operands[i].Type);
                         }
 
                         SPDLOG_INFO("Found raw cvar reference for \"{}\" at {:x}", utility::narrow(str.data()), *raw_cvar_ref);
