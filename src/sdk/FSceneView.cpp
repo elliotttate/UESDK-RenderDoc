@@ -1,5 +1,6 @@
 #include <unordered_set>
 #include <cstdint>
+#include <cstring>
 
 #include <spdlog/spdlog.h>
 
@@ -94,6 +95,76 @@ void FSceneViewInitOptionsBase::update_offsets(FSceneViewInitOptionsBase* option
     static_assert((offsetof(FSceneViewInitOptionsUE4, stereo_pass) - offsetof(FSceneViewInitOptionsUE4, family) == 0x58), "FSceneViewInitOptionsUE4 stereo_pass offset is not 0x58");
 
     SPDLOG_INFO("[FSceneViewInitOptions] Found stereo pass offset at {:x}", *s_stereo_pass_offset);
+}
+
+::FIntRect FSceneViewInitOptionsHelpers::view_rect(const FSceneViewInitOptionsBase* options, bool is_ue5) {
+    if (options == nullptr) {
+        return {};
+    }
+
+    if (is_ue5) {
+        const auto opts = reinterpret_cast<const FSceneViewInitOptionsUE5*>(options);
+        return *reinterpret_cast<const FIntRect*>(&opts->view_rect);
+    }
+
+    const auto opts = reinterpret_cast<const FSceneViewInitOptionsUE4*>(options);
+    return *reinterpret_cast<const FIntRect*>(&opts->view_rect);
+}
+
+::FIntRect FSceneViewInitOptionsHelpers::constrained_view_rect(const FSceneViewInitOptionsBase* options, bool is_ue5) {
+    if (options == nullptr) {
+        return {};
+    }
+
+    if (is_ue5) {
+        const auto opts = reinterpret_cast<const FSceneViewInitOptionsUE5*>(options);
+        return *reinterpret_cast<const FIntRect*>(&opts->constrained_view_rect);
+    }
+
+    const auto opts = reinterpret_cast<const FSceneViewInitOptionsUE4*>(options);
+    return *reinterpret_cast<const FIntRect*>(&opts->constrained_view_rect);
+}
+
+void FSceneViewInitOptionsHelpers::set_view_rect(FSceneViewInitOptionsBase* options, const ::FIntRect& rect, bool is_ue5) {
+    if (options == nullptr) {
+        return;
+    }
+
+    if (is_ue5) {
+        const auto opts = reinterpret_cast<FSceneViewInitOptionsUE5*>(options);
+        *reinterpret_cast<FIntRect*>(&opts->view_rect) = rect;
+        return;
+    }
+
+    const auto opts = reinterpret_cast<FSceneViewInitOptionsUE4*>(options);
+    *reinterpret_cast<FIntRect*>(&opts->view_rect) = rect;
+}
+
+void FSceneViewInitOptionsHelpers::set_constrained_view_rect(FSceneViewInitOptionsBase* options, const ::FIntRect& rect, bool is_ue5) {
+    if (options == nullptr) {
+        return;
+    }
+
+    if (is_ue5) {
+        const auto opts = reinterpret_cast<FSceneViewInitOptionsUE5*>(options);
+        *reinterpret_cast<FIntRect*>(&opts->constrained_view_rect) = rect;
+        return;
+    }
+
+    const auto opts = reinterpret_cast<FSceneViewInitOptionsUE4*>(options);
+    *reinterpret_cast<FIntRect*>(&opts->constrained_view_rect) = rect;
+}
+
+size_t FSceneViewInitOptionsHelpers::byte_size(bool is_ue5) {
+    return is_ue5 ? sizeof(FSceneViewInitOptionsUE5) : sizeof(FSceneViewInitOptionsUE4);
+}
+
+void FSceneViewInitOptionsHelpers::copy_typed(FSceneViewInitOptionsBase* dst, const FSceneViewInitOptionsBase* src, bool is_ue5) {
+    if (dst == nullptr || src == nullptr) {
+        return;
+    }
+
+    std::memcpy(dst, src, byte_size(is_ue5));
 }
 
 void FSceneView::constructor(const FSceneViewInitOptions* options) {
