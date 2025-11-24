@@ -97,7 +97,7 @@ void FSceneViewInitOptionsBase::update_offsets(FSceneViewInitOptionsBase* option
     SPDLOG_INFO("[FSceneViewInitOptions] Found stereo pass offset at {:x}", *s_stereo_pass_offset);
 }
 
-::FIntRect FSceneViewInitOptionsHelpers::view_rect(const FSceneViewInitOptionsBase* options, bool is_ue5) {
+FIntRect FSceneViewInitOptionsHelpers::view_rect(const FSceneViewInitOptionsBase* options, bool is_ue5) {
     if (options == nullptr) {
         return {};
     }
@@ -111,7 +111,7 @@ void FSceneViewInitOptionsBase::update_offsets(FSceneViewInitOptionsBase* option
     return *reinterpret_cast<const FIntRect*>(&opts->view_rect);
 }
 
-::FIntRect FSceneViewInitOptionsHelpers::constrained_view_rect(const FSceneViewInitOptionsBase* options, bool is_ue5) {
+FIntRect FSceneViewInitOptionsHelpers::constrained_view_rect(const FSceneViewInitOptionsBase* options, bool is_ue5) {
     if (options == nullptr) {
         return {};
     }
