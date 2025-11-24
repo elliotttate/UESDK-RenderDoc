@@ -7,6 +7,8 @@
 #include "Math.hpp"
 #include "StereoStuff.hpp"
 
+struct FIntRect;
+
 namespace sdk {
 struct FSceneViewFamily;
 struct FSceneViewStateInterface;
