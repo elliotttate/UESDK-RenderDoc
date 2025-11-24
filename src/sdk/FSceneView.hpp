@@ -2,8 +2,10 @@
 
 #include <optional>
 #include <cstdint>
+#include <cstring>
 
 #include "Math.hpp"
+#include "StereoStuff.hpp"
 
 namespace sdk {
 struct FSceneViewFamily;
@@ -104,5 +106,15 @@ using FSceneViewInitOptionsUE5 = FSceneViewInitOptionsT<double>;
 struct FSceneView {
     void constructor(const FSceneViewInitOptions* initOptions);
     static std::optional<uintptr_t> get_constructor_address();
+};
+
+struct FSceneViewInitOptionsHelpers {
+    static FIntRect view_rect(const FSceneViewInitOptionsBase* options, bool is_ue5);
+    static FIntRect constrained_view_rect(const FSceneViewInitOptionsBase* options, bool is_ue5);
+    static void set_view_rect(FSceneViewInitOptionsBase* options, const FIntRect& rect, bool is_ue5);
+    static void set_constrained_view_rect(FSceneViewInitOptionsBase* options, const FIntRect& rect, bool is_ue5);
+
+    static size_t byte_size(bool is_ue5);
+    static void copy_typed(FSceneViewInitOptionsBase* dst, const FSceneViewInitOptionsBase* src, bool is_ue5);
 };
 }
