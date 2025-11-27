@@ -48,6 +48,17 @@ UEngine** UEngine::get_lvalue() {
                 const auto result = (UEngine**)((uint8_t*)ip + ix.Length + offset);
 
                 SPDLOG_INFO("Found GEngine at {:x}", (uintptr_t)result);
+
+                // Only works when asynchronous scanning is being used so we don't block the main thread
+                try {
+                    while (result != nullptr && *result == nullptr) {
+                        SPDLOG_INFO("GEngine is nullptr, waiting...");
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    }
+                } catch (...) {
+                    SPDLOG_ERROR("Exception while waiting for GEngine to be initialized!");
+                }
+
                 return result;
             }
 
