@@ -236,8 +236,29 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
         }
 
         if (decoded->Operands[0].Type != ND_OP_REG || decoded->Operands[0].Info.Register.Reg != NDR_RCX) {
-            SPDLOG_ERROR("Failed to find lea rcx for {}", utility::narrow(str.data()));
-            return std::nullopt;
+            bool found_alternate_lea = false;
+
+            // look for it via exhaustive decode first
+            utility::exhaustive_decode((uint8_t*)start, 100, [&](INSTRUX& ix, uintptr_t ip) -> utility::ExhaustionResult {
+                // Stop at calls or jmps
+                if (ix.BranchInfo.IsBranch || std::string_view{ix.Mnemonic}.starts_with("CALL")) {
+                    return utility::ExhaustionResult::BREAK;
+                }
+
+                if (ix.Instruction == ND_INS_LEA && ix.Operands[0].Type == ND_OP_REG && ix.Operands[0].Info.Register.Reg == NDR_RCX) {
+                    SPDLOG_INFO("Found lea rcx alternative at {:x}", ip);
+                    lea_rcx_ref = ip;
+                    found_alternate_lea = true;
+                    return utility::ExhaustionResult::BREAK;
+                }
+
+                return utility::ExhaustionResult::CONTINUE;
+            });
+
+            if (!found_alternate_lea) {
+                SPDLOG_ERROR("Failed to find lea rcx for {}", utility::narrow(str.data()));
+                return std::nullopt;
+            }
         }
 
         const auto cvar = utility::resolve_displacement(*lea_rcx_ref);
