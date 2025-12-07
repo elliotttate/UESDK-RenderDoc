@@ -604,16 +604,15 @@ public:
     std::optional<size_t> OnLateUpdateApplied_RenderThread_index() const override { return 53; }
     std::optional<size_t> OnLateUpdateApplied_RenderThread_2_index() const override { return 54; }
     std::optional<size_t> GetHMDData_index() const override { return 55; }
-    std::optional<size_t> GetMotionControllerData_index() const override { return 56; }
-    std::optional<size_t> GetMotionControllerState_index() const override { return 57; }
-    std::optional<size_t> GetHandTrackingState_index() const override { return 58; }
-    std::optional<size_t> GetCurrentInteractionProfile_index() const override { return 59; }
-    std::optional<size_t> ConnectRemoteXRDevice_index() const override { return 60; }
-    std::optional<size_t> DisconnectRemoteXRDevice_index() const override { return 61; }
-    std::optional<size_t> GetPlayAreaBounds_index() const override { return 62; }
-    std::optional<size_t> GetTrackingOriginTransform_index() const override { return 63; }
-    std::optional<size_t> GetPlayAreaRect_index() const override { return 64; }
-    std::optional<size_t> GetIOpenXRHMD_index() const override { return 65; }
+    std::optional<size_t> GetMotionControllerState_index() const override { return 56; }
+    std::optional<size_t> GetHandTrackingState_index() const override { return 57; }
+    std::optional<size_t> GetCurrentInteractionProfile_index() const override { return 58; }
+    std::optional<size_t> ConnectRemoteXRDevice_index() const override { return 59; }
+    std::optional<size_t> DisconnectRemoteXRDevice_index() const override { return 60; }
+    std::optional<size_t> GetPlayAreaBounds_index() const override { return 61; }
+    std::optional<size_t> GetTrackingOriginTransform_index() const override { return 62; }
+    std::optional<size_t> GetPlayAreaRect_index() const override { return 63; }
+    std::optional<size_t> GetIOpenXRHMD_index() const override { return 64; }
 };
 }
 
