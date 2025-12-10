@@ -344,7 +344,10 @@ FUObjectArray* FUObjectArray::get() try {
             const auto first_item = potential_result->get_object(0);
             bool distance_determined = false;
 
-            for (auto i = sizeof(void*); i < 0x50; i+= sizeof(void*)) try {
+            // We used to increment by sizeof(void*) here but found that in extremely rare cases the
+            // target game may have turned off the structure alignment which is supposed to pad the size up to sizeof(void*)
+            // so we need to increment by 4 instead of sizeof(void*)
+            for (auto i = sizeof(void*); i < 0x50; i += 4) try {
                 const auto potential_next_item = (void*)((uintptr_t)first_item + i);
                 const auto potential_obj = *(void**)potential_next_item;
 
@@ -360,6 +363,28 @@ FUObjectArray* FUObjectArray::get() try {
 
                 // Make sure the first virtual function exists
                 if (**(void***)potential_obj == nullptr || IsBadReadPtr(**(void***)potential_obj, sizeof(void*))) {
+                    continue;
+                }
+
+                // Now make sure the next "object" is valid
+                // We check the second item because of the 4 byte stride
+                // when we used to do sizeof(void*), this was not necessary
+                // we don't want something on a 4 byte boundary that looks like a valid pointer but is actually not
+                const auto potential_next_next_item = (void*)((uintptr_t)potential_next_item + i);
+                const auto potential_next_obj = *(void**)potential_next_next_item;
+
+                // Make sure the "object" is valid
+                if (potential_next_obj == nullptr || IsBadReadPtr(potential_next_obj, sizeof(void*)) || ((uintptr_t)potential_next_obj & 1) != 0) {
+                    continue;
+                }
+                
+                // Now make sure the vtable is valid too
+                if (*(void**)potential_next_obj == nullptr || IsBadReadPtr(*(void**)potential_next_obj, sizeof(void*)) || ((uintptr_t)*(void**)potential_next_obj & 1) != 0) {
+                    continue;
+                }
+
+                // Now make sure the first virtual function exists
+                if (**(void***)potential_next_obj == nullptr || IsBadReadPtr(**(void***)potential_next_obj, sizeof(void*))) {
                     continue;
                 }
 
