@@ -1,4 +1,7 @@
+#include <array>
+
 #include <spdlog/spdlog.h>
+#include <utility/String.hpp>
 
 #include <utility/Scan.hpp>
 #include <tracy/Tracy.hpp>
@@ -21,19 +24,28 @@ std::optional<uintptr_t> locate_draw_window_renderthread_fn_alternate() {
             return std::nullopt;
         }
 
-        // UE5.4
-        auto ref = utility::find_function_from_string_ref(module, L"UITargetRT", true);
+        static constexpr std::array fallback_strings{
+            L"UITargetRT",          // UE5.4
+            L"SlateBatches",        // Generic UE5
+            L"SlateOutputTexture",  // UE5.5+
+            L"SlateOutputTarget",   // UE5.7+ (updated render target label)
+            L"SlateRHIRenderer::DrawWindow_RenderThread", // UE5.7+ (explicit function name reference)
+        };
 
-        // Generic UE5
-        if (!ref) {
-            SPDLOG_INFO("Failed to find UITargetRT, trying SlateBatches");
-            ref = utility::find_function_from_string_ref(module, L"SlateBatches", true);
+        std::optional<uintptr_t> ref{};
+
+        for (const auto& str : fallback_strings) {
+            SPDLOG_INFO("Trying to locate SlateRHIRenderer::DrawWindow_RenderThread via {}", utility::narrow(str));
+            ref = utility::find_function_from_string_ref(module, str, true);
+
+            if (ref) {
+                break;
+            }
         }
 
-        // >= UE5.5
         if (!ref) {
-            SPDLOG_INFO("Failed to find SlateBatches, trying SlateOutputTexture (>= UE 5.5)");
-            ref = utility::find_function_from_string_ref(module, L"SlateOutputTexture", true);
+            SPDLOG_WARN("String based search failed; falling back to Slate.DrawToVRRenderTarget usage scan");
+            return locate_draw_window_renderthread_fn();
         }
 
         if (ref) {

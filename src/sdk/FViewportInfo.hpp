@@ -17,10 +17,11 @@ struct IViewportRenderTargetProvider {
 // UE5.5+
 // TODO (?) maybe add analysis to get the GetViewportRenderTargetTexture index.
 struct ISlateViewport {
-	virtual ~ISlateViewport() {}
-	virtual void OnDrawViewport(...) = 0;
-	virtual void GetSize() = 0;
-	virtual FSlateResource* GetViewportRenderTargetTexture() const = 0;
+        virtual ~ISlateViewport() {}
+        virtual void OnDrawViewport(...) = 0;
+        virtual void GetSize() = 0;
+        // Matches UE 5.5-5.7 layout (PDB confirms GetViewportRenderTargetTexture remains the fourth entry)
+        virtual FSlateResource* GetViewportRenderTargetTexture() const = 0;
 };
 
 class FViewportInfo {
