@@ -31,6 +31,9 @@ std::optional<uintptr_t> locate_draw_window_renderthread_fn_alternate() {
             L"SlateOutputTarget",   // UE5.7+ (updated render target label)
             L"SlateRHIRenderer::DrawWindow_RenderThread", // UE5.7+ (explicit function name reference)
         };
+        static constexpr std::array fallback_strings_narrow{
+            "Slate::DrawWindow_RenderThread", // UE5.7+ (ASCII string ref)
+        };
 
         std::optional<uintptr_t> ref{};
 
@@ -40,6 +43,17 @@ std::optional<uintptr_t> locate_draw_window_renderthread_fn_alternate() {
 
             if (ref) {
                 break;
+            }
+        }
+
+        if (!ref) {
+            for (const auto& str : fallback_strings_narrow) {
+                SPDLOG_INFO("Trying to locate SlateRHIRenderer::DrawWindow_RenderThread via {}", str);
+                ref = utility::find_function_from_string_ref(module, str, true);
+
+                if (ref) {
+                    break;
+                }
             }
         }
 
