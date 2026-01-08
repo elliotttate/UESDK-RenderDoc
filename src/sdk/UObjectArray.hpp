@@ -89,7 +89,13 @@ struct FUObjectArray {
             return (void*)((uintptr_t)this + OBJECTS_OFFSET);
         }
 
-        return *(void**)((uintptr_t)this + OBJECTS_OFFSET);
+        void* ptr = *(void**)((uintptr_t)this + OBJECTS_OFFSET);
+
+        if ((uintptr_t)ptr & 1) {
+            ptr = (void*)((uintptr_t)ptr & ~uintptr_t(1));
+        }
+
+        return ptr;
     }
 
 public:

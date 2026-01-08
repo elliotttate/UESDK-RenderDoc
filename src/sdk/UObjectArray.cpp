@@ -197,30 +197,6 @@ FUObjectArray* FUObjectArray::get() try {
             int32_t& potential_max_chunks = *(int32_t*)(*displacement + 0x28);
             int32_t& potential_num_chunks = *(int32_t*)(*displacement + 0x2C);
 
-            // Verify that the first object in the list is valid
-            if (potential_obj_obj_objects != nullptr && !IsBadReadPtr(potential_obj_obj_objects, sizeof(void*))) {
-                const auto first_obj = *(void**)potential_obj_obj_objects;
-
-                if (first_obj == nullptr || IsBadReadPtr(first_obj, sizeof(void*))) {
-                    SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first object", *displacement);
-                    return utility::ExhaustionResult::CONTINUE;
-                }
-
-                const auto first_vtable = *(void**)first_obj;
-
-                if (first_vtable == nullptr || IsBadReadPtr(first_vtable, sizeof(void*))) {
-                    SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first vtable", *displacement);
-                    return utility::ExhaustionResult::CONTINUE;
-                }
-
-                const auto first_vfunc = *(void**)first_vtable;
-
-                if (first_vfunc == nullptr || IsBadReadPtr(first_vfunc, sizeof(void*))) {
-                    SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first vfunc", *displacement);
-                    return utility::ExhaustionResult::CONTINUE;
-                }
-            }
-
             // Do an initial check to see if we're operating on <= 4.10,
             // which means the array is inlined and the size and chunk amount is stored at 0x1010 (512 * 8 + OBJECTS_OFFSET)
             auto check_inlined_array = [&]() -> bool {
@@ -273,6 +249,72 @@ FUObjectArray* FUObjectArray::get() try {
             }
 
             if (!s_is_inlined_array) {
+                const bool candidate_chunked = potential_max_chunks > 0 &&
+                    potential_num_chunks > 0 &&
+                    potential_max_chunks < 1000 &&
+                    potential_num_chunks <= potential_max_chunks;
+                void* obj_objects_ptr = potential_obj_obj_objects;
+
+                if (candidate_chunked && obj_objects_ptr != nullptr && ((uintptr_t)obj_objects_ptr & 1) != 0) {
+                    obj_objects_ptr = (void*)((uintptr_t)obj_objects_ptr & ~uintptr_t(1));
+                }
+
+                // Verify that the first object in the list is valid
+                if (obj_objects_ptr != nullptr && !IsBadReadPtr(obj_objects_ptr, sizeof(void*))) {
+                    if (candidate_chunked) {
+                        const auto first_chunk = *(void**)obj_objects_ptr;
+
+                        if (first_chunk == nullptr || IsBadReadPtr(first_chunk, sizeof(void*))) {
+                            SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first chunk", *displacement);
+                            return utility::ExhaustionResult::CONTINUE;
+                        }
+
+                        auto has_valid_object = [&](size_t object_offset) -> bool {
+                            const auto first_obj = *(void**)((uintptr_t)first_chunk + object_offset);
+
+                            if (first_obj == nullptr || IsBadReadPtr(first_obj, sizeof(void*)) || ((uintptr_t)first_obj & 1) != 0) {
+                                return false;
+                            }
+
+                            const auto first_vtable = *(void**)first_obj;
+
+                            if (first_vtable == nullptr || IsBadReadPtr(first_vtable, sizeof(void*)) || ((uintptr_t)first_vtable & 1) != 0) {
+                                return false;
+                            }
+
+                            const auto first_vfunc = *(void**)first_vtable;
+
+                            return first_vfunc != nullptr && !IsBadReadPtr(first_vfunc, sizeof(void*));
+                        };
+
+                        if (!has_valid_object(0) && !has_valid_object(sizeof(void*))) {
+                            SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first object", *displacement);
+                            return utility::ExhaustionResult::CONTINUE;
+                        }
+                    } else {
+                        const auto first_obj = *(void**)obj_objects_ptr;
+
+                        if (first_obj == nullptr || IsBadReadPtr(first_obj, sizeof(void*))) {
+                            SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first object", *displacement);
+                            return utility::ExhaustionResult::CONTINUE;
+                        }
+
+                        const auto first_vtable = *(void**)first_obj;
+
+                        if (first_vtable == nullptr || IsBadReadPtr(first_vtable, sizeof(void*))) {
+                            SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first vtable", *displacement);
+                            return utility::ExhaustionResult::CONTINUE;
+                        }
+
+                        const auto first_vfunc = *(void**)first_vtable;
+
+                        if (first_vfunc == nullptr || IsBadReadPtr(first_vfunc, sizeof(void*))) {
+                            SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first vfunc", *displacement);
+                            return utility::ExhaustionResult::CONTINUE;
+                        }
+                    }
+                }
+
                 // Seen one of these be -1 normally, so we can't just rule out < 0, it has to be < -1
                 if (potential_obj_first_gc_index < -1 || potential_obj_last_non_gc_index < -1 || potential_obj_max_objects_not_consid_by_gc < -1) {
                     SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to negative values", *displacement);
@@ -295,8 +337,18 @@ FUObjectArray* FUObjectArray::get() try {
                     return utility::ExhaustionResult::CONTINUE;
                 }
 
-                if (potential_obj_obj_objects == nullptr || IsBadReadPtr(potential_obj_obj_objects, sizeof(void*))) {
+                if (obj_objects_ptr == nullptr || IsBadReadPtr(obj_objects_ptr, sizeof(void*))) {
                     SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer", *displacement);
+                    return utility::ExhaustionResult::CONTINUE;
+                }
+
+                const auto candidate_obj_max = candidate_chunked ? potential_chunked_obj_max : potential_obj_obj_max;
+                const auto candidate_obj_count = candidate_chunked ? potential_chunked_obj_count : potential_obj_obj_count;
+
+                if (candidate_obj_max <= 0 || candidate_obj_count <= 0 || candidate_obj_max < candidate_obj_count ||
+                    candidate_obj_max > 100000000 || candidate_obj_count > 100000000) {
+                    SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid object counts (max {}, count {})",
+                        *displacement, candidate_obj_max, candidate_obj_count);
                     return utility::ExhaustionResult::CONTINUE;
                 }
             }
@@ -308,8 +360,14 @@ FUObjectArray* FUObjectArray::get() try {
 
                     bool any_failed = false;
 
+                    void* obj_objects_ptr = potential_obj_obj_objects;
+
+                    if (obj_objects_ptr != nullptr && ((uintptr_t)obj_objects_ptr & 1) != 0) {
+                        obj_objects_ptr = (void*)((uintptr_t)obj_objects_ptr & ~uintptr_t(1));
+                    }
+
                     for (auto i = 0; i < potential_num_chunks; ++i) {
-                        auto potential_chunked_obj = *(void**)((uintptr_t)potential_obj_obj_objects + (i * sizeof(void*)));
+                        auto potential_chunked_obj = *(void**)((uintptr_t)obj_objects_ptr + (i * sizeof(void*)));
 
                         if (potential_chunked_obj == nullptr || IsBadReadPtr(potential_chunked_obj, sizeof(void*))) {
                             SPDLOG_INFO("GUObjectArray failed to pass the chunked test");
