@@ -37,7 +37,7 @@ public:
 
         auto object_item = sdk::FUObjectArray::get()->get_object(m_internal_index);
 
-        if (object_item == nullptr || object_item->object != m_object) {
+        if (object_item == nullptr || object_item->get_object() != m_object) {
             m_valid = false;
             return false;
         }

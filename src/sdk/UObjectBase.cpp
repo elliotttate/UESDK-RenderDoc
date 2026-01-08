@@ -774,7 +774,8 @@ void UObjectBase::add_to_root() {
     }
 
     while (true) {
-        const auto initial_value = object_item->flags;
+        auto flags_ptr = object_item->get_flags_ptr();
+        const auto initial_value = *flags_ptr;
 
         if (initial_value & (1 << 30)) {
             break;
@@ -782,7 +783,7 @@ void UObjectBase::add_to_root() {
 
         const auto new_value = initial_value | (1 << 30);
 
-        if (_InterlockedCompareExchange((volatile LONG*)&object_item->flags, (LONG)new_value, (LONG)initial_value) == initial_value) {
+        if (_InterlockedCompareExchange((volatile LONG*)flags_ptr, (LONG)new_value, (LONG)initial_value) == initial_value) {
             break;
         }
     }
@@ -803,7 +804,8 @@ void UObjectBase::remove_from_root() {
     }
 
     while (true) {
-        const auto initial_value = object_item->flags;
+        auto flags_ptr = object_item->get_flags_ptr();
+        const auto initial_value = *flags_ptr;
 
         if ((initial_value & (1 << 30)) == 0) {
             break;
@@ -811,7 +813,7 @@ void UObjectBase::remove_from_root() {
 
         const auto new_value = initial_value & ~(1 << 30);
 
-        if (_InterlockedCompareExchange((volatile LONG*)&object_item->flags, (LONG)new_value, (LONG)initial_value) == initial_value) {
+        if (_InterlockedCompareExchange((volatile LONG*)flags_ptr, (LONG)new_value, (LONG)initial_value) == initial_value) {
             break;
         }
     }
@@ -824,10 +826,10 @@ bool UObjectBase::is_pending_kill_or_unreachable() const {
 
     auto object_item = sdk::FUObjectArray::get()->get_object(get_internal_index());
 
-    if (object_item == nullptr || object_item->object != this) {
+    if (object_item == nullptr || object_item->get_object() != this) {
         return true;
     }
 
-    return (object_item->flags & (1 << 29)) != 0;
+    return (object_item->get_flags() & (1 << 29)) != 0;
 }
 }

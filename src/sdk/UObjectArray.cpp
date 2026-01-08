@@ -53,7 +53,7 @@ UObjectBase* find_uobject(const std::wstring& full_name, bool cached) {
             auto& cached = *it->second;
             const auto item = objs->get_object(cached.array_index);
 
-            if (item != nullptr && item->object == cached.instance && *(void**)cached.instance == cached.vtable) {
+            if (item != nullptr && item->get_object() == cached.instance && *(void**)cached.instance == cached.vtable) {
                 return cached.instance;
             }
         }
@@ -65,7 +65,7 @@ UObjectBase* find_uobject(const std::wstring& full_name, bool cached) {
             continue;
         }
 
-        const auto object = item->object;
+        const auto object = item->get_object();
 
         if (object == nullptr) {
             continue;
@@ -173,6 +173,30 @@ FUObjectArray* FUObjectArray::get() try {
                 return utility::ExhaustionResult::CONTINUE;
             }
 
+            struct CandidateStateGuard {
+                int32_t prev_item_distance{ s_item_distance };
+                size_t prev_item_object_offset{ s_item_object_offset };
+                size_t prev_item_flags_offset{ s_item_flags_offset };
+                bool prev_is_chunked{ s_is_chunked };
+                bool prev_is_inlined{ s_is_inlined_array };
+                bool commit{ false };
+
+                ~CandidateStateGuard() {
+                    if (!commit) {
+                        s_item_distance = prev_item_distance;
+                        s_item_object_offset = prev_item_object_offset;
+                        s_item_flags_offset = prev_item_flags_offset;
+                        s_is_chunked = prev_is_chunked;
+                        s_is_inlined_array = prev_is_inlined;
+                    }
+                }
+            };
+
+            CandidateStateGuard candidate_guard{};
+            s_is_chunked = false;
+            s_is_inlined_array = false;
+            s_item_object_offset = 0;
+            s_item_flags_offset = sizeof(void*);
             // Now, we need to analyze this "structure" to see if it's actually a GUObjectArray
             // We need to make sure the integer values look integer-like, and if casting them
             // to 8 bytes, they must point to bad memory
@@ -401,55 +425,64 @@ FUObjectArray* FUObjectArray::get() try {
             // Locate the distance between FUObjectItems
             const auto first_item = potential_result->get_object(0);
             bool distance_determined = false;
+            int32_t candidate_item_distance = 0;
+            size_t candidate_object_offset = s_item_object_offset;
 
             // We used to increment by sizeof(void*) here but found that in extremely rare cases the
             // target game may have turned off the structure alignment which is supposed to pad the size up to sizeof(void*)
             // so we need to increment by 4 instead of sizeof(void*)
             for (auto i = sizeof(void*); i < 0x50; i += 4) try {
                 const auto potential_next_item = (void*)((uintptr_t)first_item + i);
-                const auto potential_obj = *(void**)potential_next_item;
+                for (const auto object_offset : {size_t(0), sizeof(void*)}) {
+                    const auto potential_obj = *(void**)((uintptr_t)potential_next_item + object_offset);
 
-                // Make sure the "object" is valid
-                if (potential_obj == nullptr || IsBadReadPtr(potential_obj, sizeof(void*)) || ((uintptr_t)potential_obj & 1) != 0) {
-                    continue;
+                    // Make sure the "object" is valid
+                    if (potential_obj == nullptr || IsBadReadPtr(potential_obj, sizeof(void*)) || ((uintptr_t)potential_obj & 1) != 0) {
+                        continue;
+                    }
+
+                    // Now make sure the vtable is valid too
+                    if (*(void**)potential_obj == nullptr || IsBadReadPtr(*(void**)potential_obj, sizeof(void*)) || ((uintptr_t)*(void**)potential_obj & 1) != 0) {
+                        continue;
+                    }
+
+                    // Make sure the first virtual function exists
+                    if (**(void***)potential_obj == nullptr || IsBadReadPtr(**(void***)potential_obj, sizeof(void*))) {
+                        continue;
+                    }
+
+                    // Now make sure the next "object" is valid
+                    // We check the second item because of the 4 byte stride
+                    // when we used to do sizeof(void*), this was not necessary
+                    // we don't want something on a 4 byte boundary that looks like a valid pointer but is actually not
+                    const auto potential_next_next_item = (void*)((uintptr_t)potential_next_item + i);
+                    const auto potential_next_obj = *(void**)((uintptr_t)potential_next_next_item + object_offset);
+
+                    // Make sure the "object" is valid
+                    if (potential_next_obj == nullptr || IsBadReadPtr(potential_next_obj, sizeof(void*)) || ((uintptr_t)potential_next_obj & 1) != 0) {
+                        continue;
+                    }
+                    
+                    // Now make sure the vtable is valid too
+                    if (*(void**)potential_next_obj == nullptr || IsBadReadPtr(*(void**)potential_next_obj, sizeof(void*)) || ((uintptr_t)*(void**)potential_next_obj & 1) != 0) {
+                        continue;
+                    }
+
+                    // Now make sure the first virtual function exists
+                    if (**(void***)potential_next_obj == nullptr || IsBadReadPtr(**(void***)potential_next_obj, sizeof(void*))) {
+                        continue;
+                    }
+
+                    SPDLOG_INFO("[FUObjectArray::get] FUObjectItem distance: 0x{:x}", i);
+                    candidate_item_distance = i;
+                    candidate_object_offset = object_offset;
+                    distance_determined = true;
+                    break;
                 }
 
-                // Now make sure the vtable is valid too
-                if (*(void**)potential_obj == nullptr || IsBadReadPtr(*(void**)potential_obj, sizeof(void*)) || ((uintptr_t)*(void**)potential_obj & 1) != 0) {
-                    continue;
+                if (distance_determined) {
+                    break;
                 }
-
-                // Make sure the first virtual function exists
-                if (**(void***)potential_obj == nullptr || IsBadReadPtr(**(void***)potential_obj, sizeof(void*))) {
-                    continue;
-                }
-
-                // Now make sure the next "object" is valid
-                // We check the second item because of the 4 byte stride
-                // when we used to do sizeof(void*), this was not necessary
-                // we don't want something on a 4 byte boundary that looks like a valid pointer but is actually not
-                const auto potential_next_next_item = (void*)((uintptr_t)potential_next_item + i);
-                const auto potential_next_obj = *(void**)potential_next_next_item;
-
-                // Make sure the "object" is valid
-                if (potential_next_obj == nullptr || IsBadReadPtr(potential_next_obj, sizeof(void*)) || ((uintptr_t)potential_next_obj & 1) != 0) {
-                    continue;
-                }
-                
-                // Now make sure the vtable is valid too
-                if (*(void**)potential_next_obj == nullptr || IsBadReadPtr(*(void**)potential_next_obj, sizeof(void*)) || ((uintptr_t)*(void**)potential_next_obj & 1) != 0) {
-                    continue;
-                }
-
-                // Now make sure the first virtual function exists
-                if (**(void***)potential_next_obj == nullptr || IsBadReadPtr(**(void***)potential_next_obj, sizeof(void*))) {
-                    continue;
-                }
-
-                SPDLOG_INFO("[FUObjectArray::get] FUObjectItem distance: 0x{:x}", i);
-                s_item_distance = i;
-                distance_determined = true;
-                break;
             } catch(...) {
                 continue; // we can try again.
             }
@@ -459,12 +492,23 @@ FUObjectArray* FUObjectArray::get() try {
                 return utility::ExhaustionResult::CONTINUE;
             }
 
+            s_item_distance = candidate_item_distance;
+            s_item_object_offset = candidate_object_offset;
+            s_item_flags_offset = candidate_object_offset == 0 ? sizeof(void*) : 0;
+            SPDLOG_INFO("[FUObjectArray::get] FUObjectItem object offset: 0x{:x}", s_item_object_offset);
             // Now verify
             for (auto i = 0; i < potential_result->get_object_count(); ++i) try {
                 const auto potential_obj = potential_result->get_object(i);
 
                 if (potential_obj == nullptr || IsBadReadPtr(potential_obj, sizeof(void*))) {
                     SPDLOG_ERROR("[FUObjectArray::get] Failed to read potential object at index {} for {:x}, skipping", i, *displacement);
+                    return utility::ExhaustionResult::CONTINUE;
+                }
+
+                const auto obj = potential_obj->get_object();
+
+                if (obj == nullptr || IsBadReadPtr(obj, sizeof(void*)) || ((uintptr_t)obj & 1) != 0) {
+                    SPDLOG_ERROR("[FUObjectArray::get] Failed to read potential UObject at index {} for {:x}, skipping", i, *displacement);
                     return utility::ExhaustionResult::CONTINUE;
                 }
             } catch(...) {
@@ -487,10 +531,10 @@ FUObjectArray* FUObjectArray::get() try {
 
         try {
             if (auto item = result->get_object(0); item != nullptr) {
-                if (item->object != nullptr) {
+                if (item->get_object() != nullptr) {
                     const auto next_object_entry = result->get_object(1);
-                    const auto next_object = next_object_entry != nullptr ? next_object_entry->object : nullptr;
-                    item->object->update_offsets(next_object);
+                    const auto next_object = next_object_entry != nullptr ? next_object_entry->get_object() : nullptr;
+                    item->get_object()->update_offsets(next_object);
                 }
             }
         } catch(...) {
@@ -512,7 +556,7 @@ FUObjectArray* FUObjectArray::get() try {
                 continue;
             }
 
-            const auto obj = item->object;
+            const auto obj = item->get_object();
 
             if (obj == nullptr) {
                 continue;
@@ -542,7 +586,7 @@ FUObjectArray* FUObjectArray::get() try {
                     continue;
                 }
 
-                const auto obj = item->object;
+                const auto obj = item->get_object();
 
                 if (obj == nullptr) {
                     continue;
@@ -555,7 +599,7 @@ FUObjectArray* FUObjectArray::get() try {
                     continue;
                 }
 
-                if (object_at_index->object != obj) {
+                if (object_at_index->get_object() != obj) {
                     all_match = false;
 
                     SPDLOG_ERROR("[FUObjectArray::get] Object at index {} does not match object's internal index {}", i, obj_internal_index);
@@ -569,7 +613,7 @@ FUObjectArray* FUObjectArray::get() try {
                             continue;
                         }
 
-                        if (new_object_at_index->object == obj) {
+                        if (new_object_at_index->get_object() == obj) {
                             SPDLOG_INFO("[FUObjectArray::get] Found potential chunk size {} ({}), validating...", j * 1024, j);
                             resolved_chunk_size = true;
                             break;
@@ -659,7 +703,7 @@ FUObjectArray* FUObjectArray::get() try {
                 continue;
             }
             
-            const auto obj = (sdk::UObject*)item->object;
+            const auto obj = (sdk::UObject*)item->get_object();
 
             if (obj == nullptr) {
                 continue;

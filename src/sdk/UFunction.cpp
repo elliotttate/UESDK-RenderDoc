@@ -70,7 +70,7 @@ void UFunction::update_offsets() {
                 continue;
             }
 
-            const auto object = (sdk::UObject*)object_entry->object;
+            const auto object = (sdk::UObject*)object_entry->get_object();
 
             if (object == nullptr) {
                 continue;
