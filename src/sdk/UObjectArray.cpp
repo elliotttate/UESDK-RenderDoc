@@ -197,6 +197,7 @@ FUObjectArray* FUObjectArray::get() try {
             s_is_inlined_array = false;
             s_item_object_offset = 0;
             s_item_flags_offset = sizeof(void*);
+
             // Now, we need to analyze this "structure" to see if it's actually a GUObjectArray
             // We need to make sure the integer values look integer-like, and if casting them
             // to 8 bytes, they must point to bad memory
@@ -357,8 +358,7 @@ FUObjectArray* FUObjectArray::get() try {
                 }*/
 
                 if (*(uint8_t*)&potential_obj_is_open_for_disregard_for_gc > 1) {
-                    SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid boolean", *displacement);
-                    return utility::ExhaustionResult::CONTINUE;
+                    SPDLOG_INFO("Potential GUObjectArray at 0x{:x} has non-boolean OpenForDisregardForGC, continuing with other checks", *displacement);
                 }
 
                 if (obj_objects_ptr == nullptr || IsBadReadPtr(obj_objects_ptr, sizeof(void*))) {
@@ -496,6 +496,7 @@ FUObjectArray* FUObjectArray::get() try {
             s_item_object_offset = candidate_object_offset;
             s_item_flags_offset = candidate_object_offset == 0 ? sizeof(void*) : 0;
             SPDLOG_INFO("[FUObjectArray::get] FUObjectItem object offset: 0x{:x}", s_item_object_offset);
+
             // Now verify
             for (auto i = 0; i < potential_result->get_object_count(); ++i) try {
                 const auto potential_obj = potential_result->get_object(i);
@@ -518,6 +519,7 @@ FUObjectArray* FUObjectArray::get() try {
 
             SPDLOG_INFO("[FUObjectArray::get] Found GUObjectArray at 0x{:x}", *displacement);
             result = potential_result;
+            candidate_guard.commit = true;
             return utility::ExhaustionResult::BREAK;
         });
 
