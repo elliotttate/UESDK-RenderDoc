@@ -5,6 +5,7 @@
 
 #include "UProperty.hpp"
 #include "FProperty.hpp"
+#include "Utility.hpp"
 
 namespace sdk {
 void FProperty::bruteforce_fproperty_offset(FProperty* x_prop, FProperty* y_prop, FProperty* z_prop) {
@@ -42,7 +43,17 @@ void FProperty::bruteforce_fproperty_offset(FProperty* x_prop, FProperty* y_prop
     }
 
     if (!found) {
-        SPDLOG_ERROR("[FProperty] Failed to bruteforce offset field");
+        if (sdk::is_ue_57()) {
+            s_offset_offset = 0x44;
+
+            if (FField::s_uses_ufield_only) {
+                UProperty::s_offset_offset = 0x44;
+            }
+
+            SPDLOG_INFO("[FProperty] UE5.7 fallback Offset_Internal = 0x44");
+        } else {
+            SPDLOG_ERROR("[FProperty] Failed to bruteforce offset field");
+        }
     }
 }
 
@@ -103,8 +114,13 @@ void FProperty::update_offsets() try {
     }
 
     if (s_property_flags_offset == 0) {
-        SPDLOG_ERROR("[FProperty] Failed to find PropertyFlags offset");
-        return;
+        if (sdk::is_ue_57()) {
+            s_property_flags_offset = 0x38;
+            SPDLOG_INFO("[FProperty] UE5.7 fallback PropertyFlags offset 0x38");
+        } else {
+            SPDLOG_ERROR("[FProperty] Failed to find PropertyFlags offset");
+            return;
+        }
     }
 
     SPDLOG_INFO("[FProperty] done");
