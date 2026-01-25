@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string_view>
+#include <Windows.h>
 
 // Utility functions that don't seem necessary to put into kananlib
 // because of the very specific use cases they're used for
