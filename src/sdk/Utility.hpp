@@ -24,5 +24,4 @@ bool check_file_version(uint32_t ms, uint32_t ls);
 
 std::optional<std::wstring> search_for_version(const std::string& input);
 std::optional<std::wstring> search_for_version(HMODULE h);
-bool is_ue_57();
 }

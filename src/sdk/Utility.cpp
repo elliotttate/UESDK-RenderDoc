@@ -159,23 +159,4 @@ std::optional<std::wstring> search_for_version(HMODULE h) {
 
     return std::nullopt;
 }
-
-bool is_ue_57() {
-    static std::optional<bool> cached{};
-
-    if (cached.has_value()) {
-        return *cached;
-    }
-
-    if (auto version = search_for_version(utility::get_executable()); version) {
-        if (version->find(L"5.7") != std::wstring::npos) {
-            SPDLOG_INFO("Detected UE5.7 via version string");
-            cached = true;
-            return true;
-        }
-    }
-
-    cached = false;
-    return false;
-}
 }

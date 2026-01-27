@@ -16,7 +16,6 @@
 #include "FProperty.hpp"
 #include "ScriptVector.hpp"
 #include "ScriptMatrix.hpp"
-#include "Utility.hpp"
 
 #include "UClass.hpp"
 
@@ -468,39 +467,6 @@ void UStruct::update_offsets() {
     UStruct::resolve_field_offsets(child_search_start);
     UStruct::resolve_function_offsets(child_search_start);
 
-    if (sdk::is_ue_57()) {
-        bool applied = false;
-
-        if (s_child_properties_offset == 0x48) {
-            s_child_properties_offset = 0x50;
-            applied = true;
-        }
-
-        if (s_properties_size_offset == 0x50) {
-            s_properties_size_offset = 0x58;
-            applied = true;
-        }
-
-        if (s_min_alignment_offset == 0x54) {
-            s_min_alignment_offset = 0x5C;
-            applied = true;
-        }
-
-        if (FField::s_next_offset == 0x20) {
-            FField::s_next_offset = 0x18;
-            applied = true;
-        }
-
-        if (FField::s_name_offset == 0x28) {
-            FField::s_name_offset = 0x20;
-            applied = true;
-        }
-
-        if (applied) {
-            SPDLOG_INFO("[UStruct] UE5.7 fallback offsets applied");
-        }
-    }
-
     UField::update_offsets();
 }
 
@@ -555,11 +521,6 @@ void UClass::update_offsets() {
         }
     } catch(...) {
         continue;
-    }
-
-    if (sdk::is_ue_57() && s_default_object_offset == 0x118) {
-        s_default_object_offset = 0x110;
-        SPDLOG_INFO("[UClass] UE5.7 fallback DefaultObject offset 0x110");
     }
 }
 
