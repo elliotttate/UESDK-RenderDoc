@@ -29,5 +29,6 @@ public:
     // This is one of those things that's hard to just make a pattern for,
     // so bruteforcing is the next best option.
     IViewportRenderTargetProvider* get_rt_provider(FRHITexture2D* known_tex);
+    FSlateResource* get_viewport_rt_texture(IViewportRenderTargetProvider* provider);
 };
 }

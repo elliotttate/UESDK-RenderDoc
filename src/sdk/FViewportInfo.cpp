@@ -11,62 +11,51 @@
 #include "FViewportInfo.hpp"
 
 namespace sdk {
+static uint32_t g_rt_provider_vfunc_index = 0;
+
 IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* known_tex) {
-    auto resolve_offset = [this](FRHITexture2D* known_tex) -> uint32_t {
-        // cannot bruteforce!
-        if (known_tex == nullptr) {
-            return 0;
-        }
-
-        SPDLOG_INFO("Searching for FViewportInfo::GetRenderTargetProvider offset...");
-
-        for (auto i = 0; i < 0x500; i += sizeof(void*)) {
-            SPDLOG_INFO(" Examining offset 0x{:x}", i);
-
-            const auto ptr = *(uintptr_t*)((uintptr_t)this + i);
-
+    auto resolve_offset = [this](FRHITexture2D* known_tex, uint32_t& out_vfunc_index) -> uint32_t {
+        auto is_probable_rhi_object = [](uintptr_t ptr) -> bool {
             if (ptr == 0 || IsBadReadPtr((void*)ptr, sizeof(void*))) {
-                SPDLOG_INFO("  Invalid pointer at offset 0x{:x}", i);
-                continue;
+                return false;
             }
 
             const auto vtable = *(uintptr_t*)ptr;
-
             if (vtable == 0 || IsBadReadPtr((void*)vtable, sizeof(void*))) {
-                SPDLOG_INFO("  Invalid vtable at offset 0x{:x}", i);
-                continue;
+                return false;
             }
 
             const auto first_func = *(uintptr_t*)vtable;
-
             if (first_func == 0 || IsBadReadPtr((void*)first_func, sizeof(void*))) {
-                SPDLOG_INFO("  Invalid first function at offset 0x{:x}", i);
-                continue;
+                return false;
             }
-            
-            const auto module = utility::get_module_within(first_func);
+
+            return utility::get_module_within(first_func).has_value();
+        };
+
+        auto try_resolve_from_vfunc = [&](uintptr_t provider_ptr, uintptr_t vfunc) -> bool {
+            if (vfunc == 0 || IsBadReadPtr((void*)vfunc, sizeof(void*))) {
+                return false;
+            }
+
+            const auto module = utility::get_module_within(vfunc);
 
             if (!module) {
-                SPDLOG_INFO("  Invalid module at offset 0x{:x}", i);
-                continue;
+                return false;
             }
 
-            const auto rel = first_func - (uintptr_t)*module;
-            SPDLOG_INFO("  About to emulate 0x{:x} (0x{:x})", rel, first_func);
-            
             utility::ShemuContext emu{*module};
 
             emu.ctx->MemThreshold = 100;
-            emu.ctx->Registers.RegRcx = ptr;
-            emu.ctx->Registers.RegRip = first_func;
+            emu.ctx->Registers.RegRcx = provider_ptr;
+            emu.ctx->Registers.RegRip = vfunc;
 
-            while(true) {
+            while (true) {
                 if (emu.emulate() != SHEMU_SUCCESS || emu.ctx->InstructionsCount > 100) {
                     break;
                 }
 
-                // Disassemble the IP and skip over any call instructions and just make them return true.
-                // Reason being, bdshemu cannot emulate Windows API calls, so we just make the relevant function return true.
+                // Skip nested calls that shemu cannot emulate and force success paths.
                 const auto ix = utility::decode_one((uint8_t*)emu.ctx->Registers.RegRip);
 
                 if (!ix) {
@@ -74,28 +63,64 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
                 }
 
                 if (std::string_view{ix->Mnemonic}.starts_with("CALL")) {
-                    SPDLOG_INFO("  Found call at 0x{:x}, skipping it", emu.ctx->Registers.RegRip);
                     emu.ctx->Registers.RegRip += ix->Length;
                     emu.ctx->Registers.RegRax = 1;
                     continue;
                 }
             }
 
-            SPDLOG_INFO("  Emu status: {}", emu.status);
-
             const auto rax = emu.ctx->Registers.RegRax;
 
-            if (rax != 0 && !IsBadReadPtr((void*)rax, sizeof(void*) + 0x20)) {
-                const auto resource = (sdk::FSlateResource*)rax;
+            if (rax == 0 || IsBadReadPtr((void*)rax, sizeof(void*) + 0x20)) {
+                return false;
+            }
 
+            const auto resource = (sdk::FSlateResource*)rax;
+
+            if (known_tex != nullptr) {
                 if (auto result = utility::scan_ptr((uintptr_t)resource + sizeof(void*), 0x20, (uintptr_t)known_tex)) {
-                    FSlateResource::resource_offset = *result - (uintptr_t)resource;
-                    SPDLOG_INFO("  Found FViewportInfo::GetRenderTargetProvider offset: 0x{:x}", i);
+                    FSlateResource::resource_offset = (uint32_t)(*result - (uintptr_t)resource);
+                    return true;
+                }
+            }
+
+            // Some games never expose a stable known texture at startup.
+            if (is_probable_rhi_object(*(uintptr_t*)((uintptr_t)resource + sizeof(void*)))) {
+                FSlateResource::resource_offset = sizeof(void*);
+                return true;
+            }
+
+            return false;
+        };
+
+        SPDLOG_INFO("Searching for FViewportInfo::GetRenderTargetProvider offset... known_tex={:x}", (uintptr_t)known_tex);
+
+        // SHf's viewport structures can extend farther than older games.
+        for (auto i = 0; i < 0x1000; i += sizeof(void*)) {
+            const auto ptr = *(uintptr_t*)((uintptr_t)this + i);
+
+            if (ptr == 0 || IsBadReadPtr((void*)ptr, sizeof(void*))) {
+                continue;
+            }
+
+            const auto vtable = *(uintptr_t*)ptr;
+
+            if (vtable == 0 || IsBadReadPtr((void*)vtable, sizeof(void*))) {
+                continue;
+            }
+
+            // Some games place helper methods/dtors in early slots.
+            // Probe multiple entries to find GetViewportRenderTargetTexture-like behavior.
+            constexpr uint32_t max_vfunc_probe = 24;
+            for (uint32_t vi = 0; vi < max_vfunc_probe; ++vi) {
+                const auto vfunc = *(uintptr_t*)(vtable + (vi * sizeof(void*)));
+
+                if (try_resolve_from_vfunc(ptr, vfunc)) {
+                    out_vfunc_index = vi;
+                    SPDLOG_INFO("  Found FViewportInfo::GetRenderTargetProvider offset: 0x{:x} (vfunc index {})", i, vi);
                     SPDLOG_INFO("  Found FSlateResource::Resource offset: 0x{:x}", FSlateResource::resource_offset);
                     return i;
                 }
-            } else {
-                SPDLOG_INFO("  Invalid return value at offset 0x{:x} ({:x})", i, rax);
             }
         }
         
@@ -104,11 +129,24 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
         return 0x0; // PLACEHOLDER
     };
 
-    static uint32_t offset = resolve_offset(known_tex);
+    static uint32_t offset = 0;
+    static uint64_t last_resolve_attempt_ms = 0;
+
+    if (offset == 0) {
+        const auto now_ms = GetTickCount64();
+
+        // Prevent expensive brute-force scans from running every frame.
+        if (last_resolve_attempt_ms != 0 && now_ms - last_resolve_attempt_ms < 1000) {
+            return nullptr;
+        }
+
+        last_resolve_attempt_ms = now_ms;
+        offset = resolve_offset(known_tex, g_rt_provider_vfunc_index);
+    }
 
     // Keep trying to resolve it until we get a valid offset.
     if (offset == 0) {
-        offset = resolve_offset(known_tex);
+        offset = resolve_offset(known_tex, g_rt_provider_vfunc_index);
 
         if (offset == 0) {
             SPDLOG_ERROR("Failed to resolve FViewportInfo::GetRenderTargetProvider offset!");
@@ -117,6 +155,40 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
     }
 
     return *(IViewportRenderTargetProvider**)((uintptr_t)this + offset);
+}
+
+FSlateResource* FViewportInfo::get_viewport_rt_texture(IViewportRenderTargetProvider* provider) {
+    if (provider == nullptr) {
+        return nullptr;
+    }
+
+    const auto provider_ptr = (uintptr_t)provider;
+
+    if (IsBadReadPtr((void*)provider_ptr, sizeof(void*))) {
+        return nullptr;
+    }
+
+    const auto vtable = *(uintptr_t*)provider_ptr;
+
+    if (vtable == 0 || IsBadReadPtr((void*)vtable, sizeof(void*))) {
+        return nullptr;
+    }
+
+    const auto fn_ptr = *(uintptr_t*)(vtable + (g_rt_provider_vfunc_index * sizeof(void*)));
+
+    if (fn_ptr == 0 || IsBadReadPtr((void*)fn_ptr, sizeof(void*))) {
+        return nullptr;
+    }
+
+    using GetTextureFn = FSlateResource* (__fastcall*)(void*);
+    const auto fn = (GetTextureFn)fn_ptr;
+
+    __try {
+        return fn((void*)provider_ptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        SPDLOG_ERROR("Exception calling viewport RT provider vfunc index {}", g_rt_provider_vfunc_index);
+        return nullptr;
+    }
 }
 
 FRHITexture2D*& FSlateResource::get_mutable_resource() {
