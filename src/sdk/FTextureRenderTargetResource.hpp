@@ -9,6 +9,7 @@ public:
     static bool update_render_target_vtable_offset(FTextureRenderTargetResource* tex);
 
 public:
+
     FRenderTarget* as_render_target() const {
         if (!s_render_target_vtable_offset) {
             return nullptr;
