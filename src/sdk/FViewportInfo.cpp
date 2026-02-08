@@ -1,6 +1,7 @@
 #include <windows.h>
 
 #include <array>
+#include <mutex>
 
 #include <spdlog/spdlog.h>
 
@@ -53,7 +54,10 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
     if (known_tex == nullptr) {
         known_tex = get_direct_render_target_texture();
         if (known_tex != nullptr) {
-            SPDLOG_INFO_ONCE("FViewportInfo::get_rt_provider seeding known_tex from direct viewport texture.");
+            static std::once_flag s_seed_log_once{};
+            std::call_once(s_seed_log_once, []() {
+                SPDLOG_INFO("FViewportInfo::get_rt_provider seeding known_tex from direct viewport texture.");
+            });
         }
     }
 
