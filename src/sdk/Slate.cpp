@@ -124,5 +124,45 @@ std::optional<uintptr_t> locate_draw_window_renderthread_fn() {
 
     return result;
 }
+
+std::optional<uintptr_t> locate_draw_window_to_target_renderthread_fn() {
+    static auto result = []() -> std::optional<uintptr_t> {
+        ZoneScopedN("sdk::slate::locate_draw_window_to_target_renderthread_fn static init");
+        SPDLOG_INFO("Attempting to locate Slate3DRenderer::DrawWindowToTarget_RenderThread");
+
+        const auto module = sdk::get_ue_module(L"SlateRHIRenderer");
+
+        if (!module) {
+            SPDLOG_ERROR("Failed to get module");
+            return std::nullopt;
+        }
+
+        // SHf/UE5.4 path tends to carry this literal in the function body.
+        auto ref = utility::find_function_from_string_ref(module, L"SlateRenderToTarget", true);
+
+        // Fallback marker for nearby rendering flow.
+        if (!ref) {
+            SPDLOG_INFO("Failed to find SlateRenderToTarget, trying Slate3D");
+            ref = utility::find_function_from_string_ref(module, L"Slate3D", true);
+        }
+
+        if (!ref) {
+            SPDLOG_ERROR("Failed to locate Slate3DRenderer::DrawWindowToTarget_RenderThread");
+            return std::nullopt;
+        }
+
+        auto func = utility::find_function_start(*ref);
+
+        if (!func) {
+            SPDLOG_ERROR("Failed to resolve function start for Slate3DRenderer::DrawWindowToTarget_RenderThread");
+            return std::nullopt;
+        }
+
+        SPDLOG_INFO("Found Slate3DRenderer::DrawWindowToTarget_RenderThread at {:x}", *func);
+        return *func;
+    }();
+
+    return result;
+}
 }
 }

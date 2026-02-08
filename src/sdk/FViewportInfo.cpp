@@ -1,5 +1,7 @@
 #include <windows.h>
 
+#include <array>
+
 #include <spdlog/spdlog.h>
 
 #include <bdshemu.h>
@@ -10,29 +12,48 @@
 
 #include "FViewportInfo.hpp"
 
+namespace {
+bool is_probable_rhi_object(uintptr_t ptr) {
+    if (ptr == 0 || IsBadReadPtr((void*)ptr, sizeof(void*))) {
+        return false;
+    }
+
+    const auto vtable = *(uintptr_t*)ptr;
+    if (vtable == 0 || IsBadReadPtr((void*)vtable, sizeof(void*))) {
+        return false;
+    }
+
+    const auto first_func = *(uintptr_t*)vtable;
+    if (first_func == 0 || IsBadReadPtr((void*)first_func, sizeof(void*))) {
+        return false;
+    }
+
+    return utility::get_module_within(first_func).has_value();
+}
+
+bool shemu_emulate_once_safe(utility::ShemuContext* emu) {
+    __try {
+        return emu->emulate() == SHEMU_SUCCESS;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+}
+
 namespace sdk {
 static uint32_t g_rt_provider_vfunc_index = 0;
+static uint32_t g_rt_provider_offset = 0;
+static uint32_t g_direct_texture_offset = 0;
+static uint64_t g_last_provider_resolve_attempt_ms = 0;
 
 IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* known_tex) {
+    // Emulation-based provider discovery is unsafe without a known texture anchor.
+    // Always skip provider probing in this state to avoid bdshemu write AVs.
+    if (known_tex == nullptr) {
+        return nullptr;
+    }
+
     auto resolve_offset = [this](FRHITexture2D* known_tex, uint32_t& out_vfunc_index) -> uint32_t {
-        auto is_probable_rhi_object = [](uintptr_t ptr) -> bool {
-            if (ptr == 0 || IsBadReadPtr((void*)ptr, sizeof(void*))) {
-                return false;
-            }
-
-            const auto vtable = *(uintptr_t*)ptr;
-            if (vtable == 0 || IsBadReadPtr((void*)vtable, sizeof(void*))) {
-                return false;
-            }
-
-            const auto first_func = *(uintptr_t*)vtable;
-            if (first_func == 0 || IsBadReadPtr((void*)first_func, sizeof(void*))) {
-                return false;
-            }
-
-            return utility::get_module_within(first_func).has_value();
-        };
-
         auto try_resolve_from_vfunc = [&](uintptr_t provider_ptr, uintptr_t vfunc) -> bool {
             if (vfunc == 0 || IsBadReadPtr((void*)vfunc, sizeof(void*))) {
                 return false;
@@ -51,8 +72,8 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
             emu.ctx->Registers.RegRip = vfunc;
 
             while (true) {
-                if (emu.emulate() != SHEMU_SUCCESS || emu.ctx->InstructionsCount > 100) {
-                    break;
+                if (!shemu_emulate_once_safe(&emu) || emu.ctx->InstructionsCount > 100) {
+                    return false;
                 }
 
                 // Skip nested calls that shemu cannot emulate and force success paths.
@@ -129,32 +150,21 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
         return 0x0; // PLACEHOLDER
     };
 
-    static uint32_t offset = 0;
-    static uint64_t last_resolve_attempt_ms = 0;
-
-    if (offset == 0) {
+    if (g_rt_provider_offset == 0) {
         const auto now_ms = GetTickCount64();
 
         // Prevent expensive brute-force scans from running every frame.
-        if (last_resolve_attempt_ms != 0 && now_ms - last_resolve_attempt_ms < 1000) {
-            return nullptr;
+        if (g_last_provider_resolve_attempt_ms == 0 || now_ms - g_last_provider_resolve_attempt_ms >= 1000) {
+            g_last_provider_resolve_attempt_ms = now_ms;
+            g_rt_provider_offset = resolve_offset(known_tex, g_rt_provider_vfunc_index);
         }
 
-        last_resolve_attempt_ms = now_ms;
-        offset = resolve_offset(known_tex, g_rt_provider_vfunc_index);
-    }
-
-    // Keep trying to resolve it until we get a valid offset.
-    if (offset == 0) {
-        offset = resolve_offset(known_tex, g_rt_provider_vfunc_index);
-
-        if (offset == 0) {
-            SPDLOG_ERROR("Failed to resolve FViewportInfo::GetRenderTargetProvider offset!");
+        if (g_rt_provider_offset == 0) {
             return nullptr;
         }
     }
 
-    return *(IViewportRenderTargetProvider**)((uintptr_t)this + offset);
+    return *(IViewportRenderTargetProvider**)((uintptr_t)this + g_rt_provider_offset);
 }
 
 FSlateResource* FViewportInfo::get_viewport_rt_texture(IViewportRenderTargetProvider* provider) {
@@ -189,6 +199,50 @@ FSlateResource* FViewportInfo::get_viewport_rt_texture(IViewportRenderTargetProv
         SPDLOG_ERROR("Exception calling viewport RT provider vfunc index {}", g_rt_provider_vfunc_index);
         return nullptr;
     }
+}
+
+FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
+    auto resolve_direct_offset = [this]() -> uint32_t {
+        // SHf (UE 5.4.x) has a stable texture-like pointer at +0x2E8 in FSceneViewport.
+        // Keep neighboring offsets for nearby versions/build variants.
+        constexpr std::array<uint32_t, 7> preferred_offsets{
+            0x2E8, 0x2F0, 0x2D8, 0x2C8, 0x268, 0x258, 0x248
+        };
+
+        for (const auto offset : preferred_offsets) {
+            const auto ptr = *(uintptr_t*)((uintptr_t)this + offset);
+            if (is_probable_rhi_object(ptr)) {
+                SPDLOG_INFO("Using direct FViewportInfo texture offset: 0x{:x}", offset);
+                return offset;
+            }
+        }
+
+        // Last-resort scan for an in-object texture pointer around known viewport fields.
+        for (uint32_t offset = 0x200; offset < 0x380; offset += sizeof(void*)) {
+            const auto ptr = *(uintptr_t*)((uintptr_t)this + offset);
+            if (is_probable_rhi_object(ptr)) {
+                SPDLOG_INFO("Using scanned FViewportInfo texture offset: 0x{:x}", offset);
+                return offset;
+            }
+        }
+
+        return 0;
+    };
+
+    if (g_direct_texture_offset == 0) {
+        g_direct_texture_offset = resolve_direct_offset();
+    }
+
+    if (g_direct_texture_offset == 0) {
+        return nullptr;
+    }
+
+    const auto ptr = *(uintptr_t*)((uintptr_t)this + g_direct_texture_offset);
+    if (!is_probable_rhi_object(ptr)) {
+        return nullptr;
+    }
+
+    return (FRHITexture2D*)ptr;
 }
 
 FRHITexture2D*& FSlateResource::get_mutable_resource() {
