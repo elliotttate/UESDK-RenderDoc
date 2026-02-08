@@ -47,10 +47,14 @@ static uint32_t g_direct_texture_offset = 0;
 static uint64_t g_last_provider_resolve_attempt_ms = 0;
 
 IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* known_tex) {
-    // Emulation-based provider discovery is unsafe without a known texture anchor.
-    // Always skip provider probing in this state to avoid bdshemu write AVs.
+    // If the caller does not have a known UI/render texture yet, fall back to
+    // the direct viewport texture anchor. This keeps provider discovery working
+    // during startup without forcing every caller to seed known_tex first.
     if (known_tex == nullptr) {
-        return nullptr;
+        known_tex = get_direct_render_target_texture();
+        if (known_tex != nullptr) {
+            SPDLOG_INFO_ONCE("FViewportInfo::get_rt_provider seeding known_tex from direct viewport texture.");
+        }
     }
 
     auto resolve_offset = [this](FRHITexture2D* known_tex, uint32_t& out_vfunc_index) -> uint32_t {
