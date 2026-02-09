@@ -12,12 +12,20 @@ public:
         return s_display_gamma_index;
     }
 
+    static std::optional<uint32_t> get_render_target_texture_index() {
+        return s_get_render_target_texture_index;
+    }
+
 public:
     virtual ~FRenderTarget() {};
 
     FRHITexture2D** get_render_target_texture() const {
         if (!s_get_render_target_texture_index) {
-            return nullptr;
+            update_get_render_target_texture_index(this);
+
+            if (!s_get_render_target_texture_index) {
+                return nullptr;
+            }
         }
 
         return (*(GetRenderTargetTextureFn**)this)[*s_get_render_target_texture_index](this);
