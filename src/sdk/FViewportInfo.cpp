@@ -1,7 +1,10 @@
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <mutex>
+#include <optional>
+#include <string>
 
 #include <spdlog/spdlog.h>
 
@@ -12,8 +15,54 @@
 #include <utility/Scan.hpp>
 
 #include "FViewportInfo.hpp"
+#include "DynamicRHI.hpp"
 
 namespace {
+bool is_likely_d3d_or_dxgi_module(std::string_view module_path_lower) {
+    return module_path_lower.ends_with("d3d11.dll") ||
+        module_path_lower.ends_with("d3d12.dll") ||
+        module_path_lower.ends_with("d3d12core.dll") ||
+        module_path_lower.ends_with("dxgi.dll") ||
+        module_path_lower.ends_with("d3d12sdklayers.dll") ||
+        module_path_lower.ends_with("d3d11_1sdklayers.dll") ||
+        module_path_lower.ends_with("d3d11_2sdklayers.dll") ||
+        module_path_lower.ends_with("d3d11_3sdklayers.dll") ||
+        module_path_lower.ends_with("d3d11on12.dll");
+}
+
+std::optional<uintptr_t> get_dynamic_rhi_module_base() {
+    static std::optional<uintptr_t> cached{};
+    static bool attempted = false;
+
+    if (attempted) {
+        return cached;
+    }
+
+    attempted = true;
+
+    auto* rhi = sdk::FDynamicRHI::get();
+    if (rhi == nullptr) {
+        return cached;
+    }
+
+    void* vtable = nullptr;
+    __try {
+        vtable = *(void**)rhi;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        vtable = nullptr;
+    }
+
+    if (vtable == nullptr) {
+        return cached;
+    }
+
+    if (const auto module = utility::get_module_within(vtable); module) {
+        cached = reinterpret_cast<uintptr_t>(*module);
+    }
+
+    return cached;
+}
+
 bool is_probable_rhi_object(uintptr_t ptr) {
     if (ptr == 0 || IsBadReadPtr((void*)ptr, sizeof(void*))) {
         return false;
@@ -29,7 +78,24 @@ bool is_probable_rhi_object(uintptr_t ptr) {
         return false;
     }
 
-    return utility::get_module_within(first_func).has_value();
+    const auto module_within = utility::get_module_within(first_func);
+    if (!module_within) {
+        return false;
+    }
+
+    if (const auto rhi_module = get_dynamic_rhi_module_base(); rhi_module &&
+        *rhi_module == reinterpret_cast<uintptr_t>(*module_within)) {
+        return true;
+    }
+
+    const auto module_path = utility::get_module_path(*module_within);
+    if (!module_path) {
+        return false;
+    }
+
+    auto module_path_lower = *module_path;
+    std::transform(module_path_lower.begin(), module_path_lower.end(), module_path_lower.begin(), ::tolower);
+    return is_likely_d3d_or_dxgi_module(module_path_lower);
 }
 
 bool shemu_emulate_once_safe(utility::ShemuContext* emu) {
@@ -46,14 +112,20 @@ static uint32_t g_rt_provider_vfunc_index = 0;
 static uint32_t g_rt_provider_offset = 0;
 static uint32_t g_direct_texture_offset = 0;
 static uint64_t g_last_provider_resolve_attempt_ms = 0;
+static uint64_t g_last_provider_call_exception_ms = 0;
 
 IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* known_tex) {
     // If the caller does not have a known UI/render texture yet, fall back to
     // the direct viewport texture anchor. This keeps provider discovery working
     // during startup without forcing every caller to seed known_tex first.
     if (known_tex == nullptr) {
-        known_tex = get_direct_render_target_texture();
-        if (known_tex != nullptr) {
+        auto* direct_texture = get_direct_render_target_texture();
+
+        // Only seed from direct viewport texture when the candidate can resolve
+        // to a native resource. This prevents false-positive offsets from
+        // poisoning provider discovery.
+        if (direct_texture != nullptr && direct_texture->get_native_resource() != nullptr) {
+            known_tex = direct_texture;
             static std::once_flag s_seed_log_once{};
             std::call_once(s_seed_log_once, []() {
                 SPDLOG_INFO("FViewportInfo::get_rt_provider seeding known_tex from direct viewport texture.");
@@ -204,7 +276,17 @@ FSlateResource* FViewportInfo::get_viewport_rt_texture(IViewportRenderTargetProv
     __try {
         return fn((void*)provider_ptr);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        SPDLOG_ERROR("Exception calling viewport RT provider vfunc index {}", g_rt_provider_vfunc_index);
+        const auto now_ms = GetTickCount64();
+        if (g_last_provider_call_exception_ms == 0 || (now_ms - g_last_provider_call_exception_ms) >= 1000) {
+            SPDLOG_ERROR("Exception calling viewport RT provider vfunc index {}", g_rt_provider_vfunc_index);
+            g_last_provider_call_exception_ms = now_ms;
+        }
+
+        // Force rediscovery on next call. Some titles expose a valid provider
+        // pointer but a different vfunc index than what emulation selected.
+        g_rt_provider_offset = 0;
+        g_rt_provider_vfunc_index = 0;
+        g_last_provider_resolve_attempt_ms = 0;
         return nullptr;
     }
 }
@@ -225,14 +307,10 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
             }
         }
 
-        // Last-resort scan for an in-object texture pointer around known viewport fields.
-        for (uint32_t offset = 0x200; offset < 0x380; offset += sizeof(void*)) {
-            const auto ptr = *(uintptr_t*)((uintptr_t)this + offset);
-            if (is_probable_rhi_object(ptr)) {
-                SPDLOG_INFO("Using scanned FViewportInfo texture offset: 0x{:x}", offset);
-                return offset;
-            }
-        }
+        static std::once_flag s_direct_offset_fail_log_once{};
+        std::call_once(s_direct_offset_fail_log_once, []() {
+            SPDLOG_WARN("Failed to resolve direct FViewportInfo texture offset from preferred candidates.");
+        });
 
         return 0;
     };
