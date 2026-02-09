@@ -633,11 +633,11 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
     auto resolve_direct_offset = [this]() -> uint32_t {
         const bool is_shf = is_shf_executable();
 
-        // SHf's FSceneViewport layout is stable around +0x2E8 (resource refcounted
-        // field in ctor/dtor). Prefer this narrow set and avoid far offsets that
-        // can false-positive into unrelated pointers.
-        static constexpr std::array<uint32_t, 10> shf_offsets{
-            0x2E8, 0x2F0, 0x2E0, 0x2D8, 0x2D0, 0x2C8, 0x2C0, 0x300, 0x308, 0x268
+        // SHf's viewport info object keeps RHI-backed resources in the low member
+        // range (not the larger FSceneViewport layout offsets).
+        static constexpr std::array<uint32_t, 17> shf_offsets{
+            0xA0, 0xA8, 0x98, 0x90, 0xB0, 0x50,
+            0x2F0, 0x2E8, 0x2E0, 0x2D8, 0x2D0, 0x2C8, 0x2C0, 0x300, 0x308, 0x268, 0x258
         };
         static constexpr std::array<uint32_t, 12> generic_offsets{
             0x2E8, 0x2F0, 0x2F8, 0x300, 0x308, 0x2E0, 0x2D8, 0x2D0, 0x2C8, 0x2C0, 0x268, 0x258
@@ -684,8 +684,21 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
         }
 
         // Keep fallback scan bounded. Very wide scans can hit unrelated pointers
-        // and cause unstable offset choices (observed as 0x220 on SHf).
-        if (!is_shf) {
+        // and cause unstable offset choices.
+        if (is_shf) {
+            const auto scan_begin = 0x40u;
+            const auto scan_end = 0x1C0u;
+            for (uint32_t offset = scan_begin; offset < scan_end; offset += sizeof(void*)) {
+                if (is_preferred_offset(offset)) {
+                    continue;
+                }
+
+                if (try_offset(offset)) {
+                    SPDLOG_INFO("Using scanned SHf FViewportInfo texture offset: 0x{:x}", offset);
+                    return offset;
+                }
+            }
+        } else {
             const auto scan_begin = 0x200u;
             const auto scan_end = 0x380u;
             for (uint32_t offset = scan_begin; offset < scan_end; offset += sizeof(void*)) {
@@ -703,9 +716,9 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
         if (is_shf) {
             static std::once_flag s_shf_direct_fallback_log_once{};
             std::call_once(s_shf_direct_fallback_log_once, []() {
-                SPDLOG_WARN("Failed to resolve direct FViewportInfo texture offset; using SHf fallback offset 0x2F0.");
+                SPDLOG_WARN("Failed to resolve direct FViewportInfo texture offset; using SHf fallback offset 0xA0.");
             });
-            return 0x2F0;
+            return 0xA0;
         }
 
         static std::once_flag s_direct_offset_fail_log_once{};
