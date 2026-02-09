@@ -205,6 +205,55 @@ bool try_read_u64(uintptr_t address, uintptr_t& out_value) {
     }
 }
 
+FRHITexture2D* try_resolve_texture_pointer(uintptr_t value) {
+    if (value == 0) {
+        return nullptr;
+    }
+
+    std::array<uintptr_t, 4> probes{};
+    size_t probe_count = 0;
+
+    const auto push_probe = [&](uintptr_t candidate) {
+        if (candidate == 0) {
+            return;
+        }
+
+        for (size_t i = 0; i < probe_count; ++i) {
+            if (probes[i] == candidate) {
+                return;
+            }
+        }
+
+        if (probe_count < probes.size()) {
+            probes[probe_count++] = candidate;
+        }
+    };
+
+    push_probe(value);
+    push_probe(value & ~uintptr_t{0x1});
+    push_probe(value & ~uintptr_t{0xF});
+    if ((value & uintptr_t{0x1}) != 0 && value > uintptr_t{0x1}) {
+        push_probe(value - uintptr_t{0x1});
+    }
+
+    for (size_t i = 0; i < probe_count; ++i) {
+        const auto probe = probes[i];
+
+        if (is_probable_rhi_object(probe)) {
+            return (FRHITexture2D*)probe;
+        }
+
+        if (probe <= (std::numeric_limits<uintptr_t>::max)() - 0x60) {
+            uintptr_t referenced_texture = 0;
+            if (try_read_u64(probe + 0x60, referenced_texture) && is_probable_rhi_object(referenced_texture)) {
+                return (FRHITexture2D*)referenced_texture;
+            }
+        }
+    }
+
+    return nullptr;
+}
+
 FRHITexture2D* resolve_direct_texture_candidate(uintptr_t raw_ptr) {
     if (raw_ptr == 0) {
         return nullptr;
@@ -256,15 +305,22 @@ FRHITexture2D* resolve_direct_texture_candidate(uintptr_t raw_ptr) {
     for (size_t i = 0; i < candidate_count; ++i) {
         const auto candidate = candidates[i];
 
-        if (is_probable_rhi_object(candidate)) {
-            return (FRHITexture2D*)candidate;
+        if (const auto resolved = try_resolve_texture_pointer(candidate); resolved != nullptr) {
+            return resolved;
         }
 
-        // FRHITextureReference stores the referenced texture at +0x60 in UE5.x.
-        if (candidate <= (std::numeric_limits<uintptr_t>::max)() - 0x60) {
-            uintptr_t referenced_texture = 0;
-            if (try_read_u64(candidate + 0x60, referenced_texture) && is_probable_rhi_object(referenced_texture)) {
-                return (FRHITexture2D*)referenced_texture;
+        // Some viewport fields point to wrappers (for example FSlateRenderTargetRHI)
+        // that contain the FRHI texture pointer in an inner member.
+        if (candidate <= (std::numeric_limits<uintptr_t>::max)() - 0x80) {
+            for (uint32_t offset = sizeof(uintptr_t); offset < 0x80; offset += sizeof(uintptr_t)) {
+                uintptr_t nested_value = 0;
+                if (!try_read_u64(candidate + offset, nested_value)) {
+                    continue;
+                }
+
+                if (const auto nested = try_resolve_texture_pointer(nested_value); nested != nullptr) {
+                    return nested;
+                }
             }
         }
     }
@@ -371,16 +427,43 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
 
             const auto resource = (sdk::FSlateResource*)rax;
 
-            if (known_tex != nullptr) {
-                if (auto result = utility::scan_ptr((uintptr_t)resource + sizeof(void*), 0x20, (uintptr_t)known_tex)) {
-                    FSlateResource::resource_offset = (uint32_t)(*result - (uintptr_t)resource);
+            constexpr uint32_t resource_scan_bytes = 0x100;
+            FRHITexture2D* first_resolved_texture = nullptr;
+            uint32_t first_resolved_offset = 0;
+
+            for (uint32_t field_offset = sizeof(void*); field_offset < resource_scan_bytes; field_offset += sizeof(void*)) {
+                uintptr_t field_value = 0;
+                if (!try_read_u64((uintptr_t)resource + field_offset, field_value)) {
+                    continue;
+                }
+
+                auto* resolved_texture = resolve_direct_texture_candidate(field_value);
+                if (resolved_texture == nullptr) {
+                    continue;
+                }
+
+                if (first_resolved_texture == nullptr) {
+                    first_resolved_texture = resolved_texture;
+                    first_resolved_offset = field_offset;
+                }
+
+                if (known_tex != nullptr && resolved_texture == known_tex) {
+                    FSlateResource::resource_offset = field_offset;
                     return true;
                 }
             }
 
-            // Some games never expose a stable known texture at startup.
-            if (is_probable_rhi_object(*(uintptr_t*)((uintptr_t)resource + sizeof(void*)))) {
-                FSlateResource::resource_offset = sizeof(void*);
+            // Some games do not expose a stable known texture for matching. When
+            // we can still resolve any plausible texture field, use that offset.
+            if (first_resolved_texture != nullptr) {
+                if (known_tex != nullptr && first_resolved_texture != known_tex) {
+                    SPDLOG_INFO(
+                        "  Falling back to first resolved FSlateResource texture field at 0x{:x} (known_tex mismatch).",
+                        first_resolved_offset
+                    );
+                }
+
+                FSlateResource::resource_offset = first_resolved_offset;
                 return true;
             }
 
@@ -405,7 +488,7 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
 
             // Some games place helper methods/dtors in early slots.
             // Probe multiple entries to find GetViewportRenderTargetTexture-like behavior.
-            const auto max_vfunc_probe = is_shf_executable() ? 16u : 24u;
+            const auto max_vfunc_probe = is_shf_executable() ? 32u : 24u;
             for (uint32_t vi = 0; vi < max_vfunc_probe; ++vi) {
                 const auto vfunc = *(uintptr_t*)(vtable + (vi * sizeof(void*)));
 
@@ -426,15 +509,19 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
     if (g_rt_provider_offset == 0) {
         const auto now_ms = GetTickCount64();
         const auto retry_interval_ms = uint64_t{1000} << (std::min)(g_provider_resolve_failures, 6u);
+        bool attempted_resolve = false;
 
         // Prevent expensive brute-force scans from running every frame.
         if (g_last_provider_resolve_attempt_ms == 0 || now_ms - g_last_provider_resolve_attempt_ms >= retry_interval_ms) {
             g_last_provider_resolve_attempt_ms = now_ms;
+            attempted_resolve = true;
             g_rt_provider_offset = resolve_offset(known_tex, g_rt_provider_vfunc_index);
         }
 
         if (g_rt_provider_offset == 0) {
-            ++g_provider_resolve_failures;
+            if (attempted_resolve) {
+                ++g_provider_resolve_failures;
+            }
             return nullptr;
         }
 
