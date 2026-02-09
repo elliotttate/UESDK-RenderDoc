@@ -325,11 +325,23 @@ void* FRHITexture::get_native_resource() const {
     const auto rhi_module_base = get_dynamic_rhi_module_base();
     const auto vtable_module = utility::get_module_within(vtable).value_or(nullptr);
     if (rhi_module_base && vtable_module != nullptr && (uintptr_t)vtable_module != *rhi_module_base) {
-        if (!g_logged_rhi_module_mismatch.exchange(true)) {
-            SPDLOG_WARN("FRHITexture vtable module {:x} does not match RHI module {:x}; skipping GetNativeResource",
-                (uintptr_t)vtable_module, *rhi_module_base);
+        bool allow_mismatch = false;
+
+        if ((uintptr_t)vtable_module == reinterpret_cast<uintptr_t>(utility::get_executable())) {
+            allow_mismatch = true;
+        } else if (const auto module_path = utility::get_module_path(vtable_module); module_path) {
+            auto module_path_lower = *module_path;
+            std::transform(module_path_lower.begin(), module_path_lower.end(), module_path_lower.begin(), ::tolower);
+            allow_mismatch = is_d3d_module(module_path_lower);
         }
-        return nullptr;
+
+        if (!allow_mismatch) {
+            if (!g_logged_rhi_module_mismatch.exchange(true)) {
+                SPDLOG_WARN("FRHITexture vtable module {:x} does not match RHI module {:x}; skipping GetNativeResource",
+                    (uintptr_t)vtable_module, *rhi_module_base);
+            }
+            return nullptr;
+        }
     }
 
     const auto vtable_key = reinterpret_cast<uintptr_t>(vtable);

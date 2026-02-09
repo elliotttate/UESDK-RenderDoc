@@ -132,7 +132,10 @@ bool is_probable_rhi_object(uintptr_t ptr) {
 
     auto module_path_lower = *module_path;
     std::transform(module_path_lower.begin(), module_path_lower.end(), module_path_lower.begin(), ::tolower);
-    return is_likely_d3d_or_dxgi_module(module_path_lower);
+
+    // D3D/DXGI-backed pointers can appear in viewport-adjacent fields and are
+    // not necessarily FRHITexture objects. Require a plausible FRHI header too.
+    return is_likely_d3d_or_dxgi_module(module_path_lower) && has_valid_rhi_header(ptr);
 }
 
 bool shemu_emulate_once_safe(utility::ShemuContext* emu) {
@@ -297,9 +300,11 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
         }
     }
 
-    // Avoid multi-second provider brute-force scans when no texture anchor exists yet.
-    // This keeps the render thread from stalling during early startup.
-    if (known_tex == nullptr) {
+    // Most games should not brute-force provider scanning without a texture
+    // anchor. SHf needs this fallback because direct texture offset discovery can
+    // legitimately lag behind startup.
+    const bool allow_anchorless_probe = is_shf_executable();
+    if (known_tex == nullptr && !allow_anchorless_probe) {
         return nullptr;
     }
 
@@ -538,17 +543,19 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
         }
 
         // Keep fallback scan bounded. Very wide scans can hit unrelated pointers
-        // and cause unstable offset choices (observed as 0x3E8 on SHf).
-        const auto scan_begin = is_shf ? 0x220u : 0x200u;
-        const auto scan_end = is_shf ? 0x330u : 0x380u;
-        for (uint32_t offset = scan_begin; offset < scan_end; offset += sizeof(void*)) {
-            if (is_preferred_offset(offset)) {
-                continue;
-            }
+        // and cause unstable offset choices (observed as 0x220 on SHf).
+        if (!is_shf) {
+            const auto scan_begin = 0x200u;
+            const auto scan_end = 0x380u;
+            for (uint32_t offset = scan_begin; offset < scan_end; offset += sizeof(void*)) {
+                if (is_preferred_offset(offset)) {
+                    continue;
+                }
 
-            if (try_offset(offset)) {
-                SPDLOG_INFO("Using scanned FViewportInfo texture offset: 0x{:x}", offset);
-                return offset;
+                if (try_offset(offset)) {
+                    SPDLOG_INFO("Using scanned FViewportInfo texture offset: 0x{:x}", offset);
+                    return offset;
+                }
             }
         }
 
