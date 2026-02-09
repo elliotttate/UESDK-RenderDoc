@@ -44,6 +44,24 @@ bool is_d3d_resource_ptr(void* candidate);
 std::mutex g_native_resource_mutex{};
 std::unordered_map<uintptr_t, NativeResourceSelection> g_native_resource_cache{};
 std::atomic<bool> g_logged_rhi_module_mismatch{false};
+std::atomic<uint32_t> g_shf_native_resource_index{0};
+std::atomic<bool> g_shf_native_probe_failed_logged{false};
+
+bool is_shf_executable() {
+    static const bool cached = []() {
+        const auto path = utility::get_module_path(utility::get_executable());
+
+        if (!path) {
+            return false;
+        }
+
+        auto lowered = *path;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), ::tolower);
+        return lowered.find("shf-win64-shipping.exe") != std::string::npos;
+    }();
+
+    return cached;
+}
 
 std::optional<uintptr_t> get_dynamic_rhi_module_base() {
     static std::optional<uintptr_t> cached{};
@@ -331,7 +349,7 @@ void* FRHITexture::get_native_resource() const {
         auto select_vtable_index = [&](const FRHITexture* tex) -> NativeResourceSelection {
             ZoneScopedN("FRHITexture::get_native_resource select");
             NativeResourceSelection selection{};
-            SPDLOG_INFO("Attempting to get vtable index for FRHITexture::GetNativeResource");
+            const bool is_shf = is_shf_executable();
 
             const auto is_ue_57 = []() -> bool {
             if (const auto version = sdk::search_for_version(utility::get_executable());
@@ -418,88 +436,27 @@ void* FRHITexture::get_native_resource() const {
                 }
             };
 
-            if (is_ue_57) {
-                constexpr size_t kKnownIndex = 5;
-                const auto func = vtable[kKnownIndex];
-
-                if (func != nullptr && !IsBadReadPtr(func, 1)) {
-                    uint8_t filler_data[0x100]{};
-                    bool had_exception = false;
-                    void* potential_resource = safe_get_native_resource(func, tex, &filler_data, &had_exception);
-                    if (!had_exception) {
-                        void* out_value = read_out_param_value(&filler_data, sizeof(filler_data));
-                        void* out_direct = find_d3d_resource_ptr_in_buffer(&filler_data, sizeof(filler_data));
-                        potential_resource = normalize_native_resource_result(potential_resource, &filler_data, sizeof(filler_data));
-
-                        evaluate_candidate(kKnownIndex, potential_resource, out_value, out_direct, true);
-
-                        if (best_candidate.index == kKnownIndex && best_candidate.kind != CandidateKind::None) {
-                            selection.index = best_candidate.index;
-                            selection.kind = best_candidate.kind;
-                            selection.wrapper_offset = best_candidate.wrapper_offset;
-                            SPDLOG_INFO("UE5.7: validated GetNativeResource vtable index {} ({})",
-                                kKnownIndex,
-                                best_candidate.kind == CandidateKind::OutParam ? "out param" :
-                                best_candidate.kind == CandidateKind::Direct ? "direct" :
-                                best_candidate.kind == CandidateKind::Wrapper ? "wrapper" : "none");
-                            return selection;
-                        }
-                    } else {
-                        SPDLOG_WARN("UE5.7: exception while probing fixed GetNativeResource vtable index {}, falling back to scan",
-                            kKnownIndex);
-                    }
-                } else {
-                    SPDLOG_WARN("UE5.7: GetNativeResource vtable index {} invalid; falling back to scan", kKnownIndex);
-                }
-
-                SPDLOG_WARN("UE5.7: fixed GetNativeResource vtable index did not yield a D3D resource; falling back to scan");
-            }
-
-            if (vtable_module) {
-                SPDLOG_INFO(" Vtable: {:x} (rel {:x})", (uintptr_t)vtable, (uintptr_t)vtable - (uintptr_t)vtable_module);
-            } else {
-                SPDLOG_INFO(" Vtable: {:x} (could not detect module)", (uintptr_t)vtable);
-            }
-
-            std::unordered_set<uintptr_t> seen_functions{};
-
-            // Start at 1 to skip over the destructor.
-            // Start at 2 to skip over some weird function that also calls the destructor.
-            bool reached_end = false;
-
-            for (auto i = 2; i < 15; ++i) {
-                SPDLOG_INFO(" Examining index {}", i);
-
+            const auto probe_index = [&](size_t i, bool is_known, uint32_t* exception_count = nullptr) -> bool {
                 const auto func = vtable[i];
                 const auto func_addr = reinterpret_cast<uintptr_t>(func);
 
-                if (func == nullptr || seen_functions.contains(func_addr)) {
-                    reached_end = true;
-                    break;
+                if (func == nullptr || func_addr == 0 || IsBadReadPtr(func, 1)) {
+                    return false;
                 }
 
-                if (func == nullptr || IsBadReadPtr(func, 1)) {
-                    SPDLOG_ERROR("Encountered bad function pointer at index {} before finding GetNativeResource", i);
-                    reached_end = true;
-                    break;
-                }
-
-                seen_functions.insert(func_addr);
-
-                // Pass in dummy data in-case the function has an out parameter
-                // so we don't cause a segfault.
                 uint8_t filler_data[0x100]{};
-
-                void* potential_resource = nullptr;
-
                 bool had_exception = false;
-                potential_resource = safe_get_native_resource(func, tex, &filler_data, &had_exception);
+                void* potential_resource = safe_get_native_resource(func, tex, &filler_data, &had_exception);
+
                 if (had_exception) {
-                    SPDLOG_WARN("Encountered exception when calling function at index {}", i);
-                    continue;
+                    if (exception_count != nullptr) {
+                        ++(*exception_count);
+                    }
+                    return false;
                 }
+
                 const auto out_value = read_out_param_value(&filler_data, sizeof(filler_data));
-                void* out_direct = find_d3d_resource_ptr_in_buffer(&filler_data, sizeof(filler_data));
+                const auto out_direct = find_d3d_resource_ptr_in_buffer(&filler_data, sizeof(filler_data));
                 potential_resource = normalize_native_resource_result(potential_resource, &filler_data, sizeof(filler_data));
 
                 void* candidate_for_eval = potential_resource;
@@ -510,57 +467,27 @@ void* FRHITexture::get_native_resource() const {
                     }
                 }
 
-                evaluate_candidate(i, candidate_for_eval, out_value, out_direct, false);
+                const auto score_before = best_score;
+                evaluate_candidate(i, candidate_for_eval, out_value, out_direct, is_known);
+                return best_score > score_before;
+            };
 
-                if (potential_resource == nullptr || IsBadReadPtr(potential_resource, sizeof(void*))) {
-                    continue;
+            const auto finalize_selection = [&]() -> NativeResourceSelection {
+                if (best_candidate.index == 0) {
+                    if (is_shf && !g_shf_native_probe_failed_logged.exchange(true)) {
+                        SPDLOG_WARN("SHf: failed to resolve FRHITexture::GetNativeResource index; caching null for this vtable.");
+                    }
+                    return selection;
                 }
 
-                const auto potential_vtable = *(void**)potential_resource;
-
-                if (potential_vtable == nullptr || IsBadReadPtr(potential_vtable, sizeof(void*))) {
-                    continue;
-                }
-
-                const auto module_within = utility::get_module_within(potential_vtable);
-
-                if (!module_within) {
-                    continue;
-                }
-
-                const auto module_path = utility::get_module_path(*module_within);
-
-                if (!module_path) {
-                    continue;
-                }
-
-                if (potential_vtable == vtable) {
-                    SPDLOG_INFO(" Index {} returned a pointer with the same vtable as the FRHITexture", i);
-                    continue;
-                }
-
-                // create a lowercase copy of the module path
-                auto module_path_lower = std::string(*module_path);
-                std::transform(module_path_lower.begin(), module_path_lower.end(), module_path_lower.begin(), ::tolower);
-
-                SPDLOG_INFO(" Function at {} returned a pointer with a vtable in {}", i, *module_path);
-                SPDLOG_INFO(" vtable: {:x} (rel {:x})", (uintptr_t)potential_vtable, (uintptr_t)potential_vtable - (uintptr_t)*module_within);
-
-                // Standard path for semi-newer UE versions
-                if (is_d3d_module(module_path_lower)) {
-                    continue;
-                }
-
-                const auto returned_object = potential_resource;
-                if (auto wrapper_offset = find_d3d_resource_offset(returned_object)) {
-                    continue;
-                }
-            }
-
-            if (best_candidate.index != 0) {
                 selection.index = best_candidate.index;
                 selection.kind = best_candidate.kind;
                 selection.wrapper_offset = best_candidate.wrapper_offset;
+
+                if (is_shf) {
+                    g_shf_native_resource_index.store((uint32_t)best_candidate.index);
+                    g_shf_native_probe_failed_logged.store(false);
+                }
 
                 if (best_candidate.kind == CandidateKind::Wrapper && best_candidate.wrapper_offset) {
                     SPDLOG_INFO("Selected vtable index {} for FRHITexture::GetNativeResource (wrapper offset {})",
@@ -574,9 +501,66 @@ void* FRHITexture::get_native_resource() const {
                 }
 
                 return selection;
+            };
+
+            if (is_ue_57) {
+                constexpr size_t kKnownIndex = 5;
+                if (probe_index(kKnownIndex, true) && best_candidate.index == kKnownIndex && best_candidate.kind != CandidateKind::None) {
+                    return finalize_selection();
+                }
             }
 
-            SPDLOG_ERROR("Failed to find vtable index for FRHITexture::GetNativeResource");
+            if (is_shf) {
+                const auto fixed_index = g_shf_native_resource_index.load();
+                if (fixed_index >= 2 && fixed_index < 15) {
+                    if (probe_index(fixed_index, true) && best_candidate.kind != CandidateKind::None) {
+                        return finalize_selection();
+                    }
+                }
+
+                // SHf tends to resolve around this area and probing early slots can
+                // trigger expensive exceptions from unrelated virtual methods.
+                constexpr std::array<size_t, 6> shf_candidate_indices{8, 9, 7, 10, 6, 11};
+                for (const auto idx : shf_candidate_indices) {
+                    probe_index(idx, true);
+                    if (best_candidate.kind != CandidateKind::None && best_candidate.index == idx) {
+                        return finalize_selection();
+                    }
+                }
+            }
+
+            std::unordered_set<uintptr_t> seen_functions{};
+            uint32_t exception_count = 0;
+
+            const size_t scan_begin = is_shf ? 6 : 2;
+            const size_t scan_end = is_shf ? 12 : 15;
+
+            for (auto i = scan_begin; i < scan_end; ++i) {
+                const auto func = vtable[i];
+                const auto func_addr = reinterpret_cast<uintptr_t>(func);
+
+                if (func == nullptr || seen_functions.contains(func_addr)) {
+                    break;
+                }
+
+                if (func == nullptr || IsBadReadPtr(func, 1)) {
+                    break;
+                }
+
+                seen_functions.insert(func_addr);
+                probe_index(i, false, &exception_count);
+            }
+
+            if (best_candidate.index != 0) {
+                return finalize_selection();
+            }
+
+            if (!is_shf) {
+                SPDLOG_ERROR("Failed to find vtable index for FRHITexture::GetNativeResource");
+            } else if (exception_count > 0 && !g_shf_native_probe_failed_logged.exchange(true)) {
+                SPDLOG_WARN("SHf: GetNativeResource probing saw {} exceptions and no valid D3D candidate.", exception_count);
+            }
+
             return selection;
         };
 
@@ -603,8 +587,18 @@ void* FRHITexture::get_native_resource() const {
     result = safe_get_native_resource(func, this, &filler_data, &had_exception);
     if (had_exception) {
         SPDLOG_ERROR("Encountered exception when calling GetNativeResource at index {}", selection.index);
+
         std::scoped_lock lock(g_native_resource_mutex);
-        g_native_resource_cache.erase(vtable_key);
+        if (is_shf_executable()) {
+            // Avoid expensive re-probing loops on SHf when a virtual entry is unstable.
+            g_native_resource_cache[vtable_key] = NativeResourceSelection{};
+            if (g_shf_native_resource_index.load() == selection.index) {
+                g_shf_native_resource_index.store(0);
+            }
+        } else {
+            g_native_resource_cache.erase(vtable_key);
+        }
+
         return nullptr;
     }
     void* out_value = read_out_param_value(&filler_data, sizeof(filler_data));

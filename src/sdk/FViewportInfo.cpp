@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
 
 #include <spdlog/spdlog.h>
 
@@ -30,19 +32,48 @@ bool is_likely_d3d_or_dxgi_module(std::string_view module_path_lower) {
         module_path_lower.ends_with("d3d11on12.dll");
 }
 
+bool is_shf_executable() {
+    static const bool cached = []() {
+        const auto path = utility::get_module_path(utility::get_executable());
+        if (!path) {
+            return false;
+        }
+
+        auto lowered = *path;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), ::tolower);
+        return lowered.find("shf-win64-shipping.exe") != std::string::npos;
+    }();
+
+    return cached;
+}
+
+bool has_valid_rhi_header(uintptr_t ptr) {
+    __try {
+        const auto ref_count = *(int32_t*)(ptr + 0x8);
+        const auto rhi_type = *(uint8_t*)(ptr + 0xC);
+
+        if (ref_count < 0 || ref_count > 0x3FFFFFFF) {
+            return false;
+        }
+
+        // UE5 texture-like FRHIResource types observed in SHf:
+        // 0x14 = FRHITexture, 0x19 = FRHITextureReference.
+        // Keep a small contiguous range for nearby engine variants.
+        return rhi_type >= 0x14 && rhi_type <= 0x1B;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 std::optional<uintptr_t> get_dynamic_rhi_module_base() {
     static std::optional<uintptr_t> cached{};
-    static bool attempted = false;
-
-    if (attempted) {
+    if (cached) {
         return cached;
     }
 
-    attempted = true;
-
     auto* rhi = sdk::FDynamicRHI::get();
     if (rhi == nullptr) {
-        return cached;
+        return {};
     }
 
     void* vtable = nullptr;
@@ -53,7 +84,7 @@ std::optional<uintptr_t> get_dynamic_rhi_module_base() {
     }
 
     if (vtable == nullptr) {
-        return cached;
+        return {};
     }
 
     if (const auto module = utility::get_module_within(vtable); module) {
@@ -88,6 +119,12 @@ bool is_probable_rhi_object(uintptr_t ptr) {
         return true;
     }
 
+    // Monolithic UE builds may place FRHI* implementations in the game module.
+    // Accept executable-backed objects only when the FRHI header/tag looks valid.
+    if (reinterpret_cast<uintptr_t>(*module_within) == reinterpret_cast<uintptr_t>(utility::get_executable())) {
+        return has_valid_rhi_header(ptr);
+    }
+
     const auto module_path = utility::get_module_path(*module_within);
     if (!module_path) {
         return false;
@@ -105,6 +142,133 @@ bool shemu_emulate_once_safe(utility::ShemuContext* emu) {
         return false;
     }
 }
+
+bool is_executable_pointer_in_module(uintptr_t rip, HMODULE module, size_t module_size) {
+    if (rip == 0 || rip == std::numeric_limits<uintptr_t>::max()) {
+        return false;
+    }
+
+    if (module == nullptr || module_size == 0) {
+        return false;
+    }
+
+    const auto module_begin = reinterpret_cast<uintptr_t>(module);
+    const auto module_end = module_begin + module_size;
+
+    if (rip < module_begin || rip >= module_end) {
+        return false;
+    }
+
+    if (IsBadReadPtr((void*)rip, 16)) {
+        return false;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery((void*)rip, &mbi, sizeof(mbi)) == 0) {
+        return false;
+    }
+
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+        return false;
+    }
+
+    const auto protection = mbi.Protect & 0xFF;
+    return protection == PAGE_EXECUTE ||
+        protection == PAGE_EXECUTE_READ ||
+        protection == PAGE_EXECUTE_READWRITE ||
+        protection == PAGE_EXECUTE_WRITECOPY;
+}
+
+bool decode_one_safe(uint8_t* ip, INSTRUX& out_ix, size_t max_size = 1000) {
+    if (ip == nullptr || max_size == 0 || IsBadReadPtr(ip, 16)) {
+        return false;
+    }
+
+    __try {
+        const auto status = NdDecodeEx(&out_ix, ip, max_size, ND_CODE_64, ND_DATA_64);
+        return ND_SUCCESS(status);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool try_read_u64(uintptr_t address, uintptr_t& out_value) {
+    __try {
+        out_value = *(uintptr_t*)address;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_value = 0;
+        return false;
+    }
+}
+
+FRHITexture2D* resolve_direct_texture_candidate(uintptr_t raw_ptr) {
+    if (raw_ptr == 0) {
+        return nullptr;
+    }
+
+    std::array<uintptr_t, 16> candidates{};
+    size_t candidate_count = 0;
+
+    const auto push_candidate = [&](uintptr_t value) {
+        if (value == 0) {
+            return;
+        }
+
+        for (size_t i = 0; i < candidate_count; ++i) {
+            if (candidates[i] == value) {
+                return;
+            }
+        }
+
+        if (candidate_count < candidates.size()) {
+            candidates[candidate_count++] = value;
+        }
+    };
+
+    const auto aligned_ptr = raw_ptr & ~uintptr_t{0xF};
+
+    push_candidate(raw_ptr);
+    push_candidate(aligned_ptr);
+    push_candidate(raw_ptr & ~uintptr_t{0x1});
+
+    if ((raw_ptr & uintptr_t{0x1}) != 0) {
+        push_candidate(raw_ptr - uintptr_t{0x1});
+    }
+
+    uintptr_t first_level = 0;
+    if (try_read_u64(raw_ptr, first_level)) {
+        push_candidate(first_level);
+    }
+
+    if (aligned_ptr != raw_ptr && try_read_u64(aligned_ptr, first_level)) {
+        push_candidate(first_level);
+    }
+
+    if (raw_ptr <= (std::numeric_limits<uintptr_t>::max)() - sizeof(uintptr_t) &&
+        try_read_u64(raw_ptr + sizeof(uintptr_t), first_level)) {
+        push_candidate(first_level);
+    }
+
+    for (size_t i = 0; i < candidate_count; ++i) {
+        const auto candidate = candidates[i];
+
+        if (is_probable_rhi_object(candidate)) {
+            return (FRHITexture2D*)candidate;
+        }
+
+        // FRHITextureReference stores the referenced texture at +0x60 in UE5.x.
+        if (candidate <= (std::numeric_limits<uintptr_t>::max)() - 0x60) {
+            uintptr_t referenced_texture = 0;
+            if (try_read_u64(candidate + 0x60, referenced_texture) && is_probable_rhi_object(referenced_texture)) {
+                return (FRHITexture2D*)referenced_texture;
+            }
+        }
+    }
+
+    return nullptr;
+}
+
 }
 
 namespace sdk {
@@ -113,6 +277,7 @@ static uint32_t g_rt_provider_offset = 0;
 static uint32_t g_direct_texture_offset = 0;
 static uint64_t g_last_provider_resolve_attempt_ms = 0;
 static uint64_t g_last_provider_call_exception_ms = 0;
+static uint32_t g_provider_resolve_failures = 0;
 
 IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* known_tex) {
     // If the caller does not have a known UI/render texture yet, fall back to
@@ -121,16 +286,21 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
     if (known_tex == nullptr) {
         auto* direct_texture = get_direct_render_target_texture();
 
-        // Only seed from direct viewport texture when the candidate can resolve
-        // to a native resource. This prevents false-positive offsets from
-        // poisoning provider discovery.
-        if (direct_texture != nullptr && direct_texture->get_native_resource() != nullptr) {
+        // Avoid native-resource probing during startup; that path can be very
+        // expensive on SHf and is not required to validate a likely FRHI texture.
+        if (direct_texture != nullptr && is_probable_rhi_object((uintptr_t)direct_texture)) {
             known_tex = direct_texture;
             static std::once_flag s_seed_log_once{};
             std::call_once(s_seed_log_once, []() {
                 SPDLOG_INFO("FViewportInfo::get_rt_provider seeding known_tex from direct viewport texture.");
             });
         }
+    }
+
+    // Avoid multi-second provider brute-force scans when no texture anchor exists yet.
+    // This keeps the render thread from stalling during early startup.
+    if (known_tex == nullptr) {
+        return nullptr;
     }
 
     auto resolve_offset = [this](FRHITexture2D* known_tex, uint32_t& out_vfunc_index) -> uint32_t {
@@ -145,6 +315,11 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
                 return false;
             }
 
+            const auto module_size = utility::get_module_size(*module).value_or(0);
+            if (module_size == 0) {
+                return false;
+            }
+
             utility::ShemuContext emu{*module};
 
             emu.ctx->MemThreshold = 100;
@@ -156,15 +331,28 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
                     return false;
                 }
 
-                // Skip nested calls that shemu cannot emulate and force success paths.
-                const auto ix = utility::decode_one((uint8_t*)emu.ctx->Registers.RegRip);
+                const auto rip = (uintptr_t)emu.ctx->Registers.RegRip;
+                if (!is_executable_pointer_in_module(rip, *module, module_size)) {
+                    return false;
+                }
 
-                if (!ix) {
+                // Skip nested calls that shemu cannot emulate and force success paths.
+                INSTRUX ix{};
+                if (!decode_one_safe((uint8_t*)rip, ix)) {
                     break;
                 }
 
-                if (std::string_view{ix->Mnemonic}.starts_with("CALL")) {
-                    emu.ctx->Registers.RegRip += ix->Length;
+                if (std::string_view{ix.Mnemonic}.starts_with("CALL")) {
+                    if (rip > std::numeric_limits<uintptr_t>::max() - ix.Length) {
+                        return false;
+                    }
+
+                    const auto next_rip = rip + ix.Length;
+                    if (!is_executable_pointer_in_module(next_rip, *module, module_size)) {
+                        return false;
+                    }
+
+                    emu.ctx->Registers.RegRip = next_rip;
                     emu.ctx->Registers.RegRax = 1;
                     continue;
                 }
@@ -196,8 +384,8 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
 
         SPDLOG_INFO("Searching for FViewportInfo::GetRenderTargetProvider offset... known_tex={:x}", (uintptr_t)known_tex);
 
-        // SHf's viewport structures can extend farther than older games.
-        for (auto i = 0; i < 0x1000; i += sizeof(void*)) {
+        const auto max_object_scan = is_shf_executable() ? 0x400 : 0x800;
+        for (auto i = 0; i < max_object_scan; i += sizeof(void*)) {
             const auto ptr = *(uintptr_t*)((uintptr_t)this + i);
 
             if (ptr == 0 || IsBadReadPtr((void*)ptr, sizeof(void*))) {
@@ -212,7 +400,7 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
 
             // Some games place helper methods/dtors in early slots.
             // Probe multiple entries to find GetViewportRenderTargetTexture-like behavior.
-            constexpr uint32_t max_vfunc_probe = 24;
+            const auto max_vfunc_probe = is_shf_executable() ? 16u : 24u;
             for (uint32_t vi = 0; vi < max_vfunc_probe; ++vi) {
                 const auto vfunc = *(uintptr_t*)(vtable + (vi * sizeof(void*)));
 
@@ -232,16 +420,20 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
 
     if (g_rt_provider_offset == 0) {
         const auto now_ms = GetTickCount64();
+        const auto retry_interval_ms = uint64_t{1000} << (std::min)(g_provider_resolve_failures, 6u);
 
         // Prevent expensive brute-force scans from running every frame.
-        if (g_last_provider_resolve_attempt_ms == 0 || now_ms - g_last_provider_resolve_attempt_ms >= 1000) {
+        if (g_last_provider_resolve_attempt_ms == 0 || now_ms - g_last_provider_resolve_attempt_ms >= retry_interval_ms) {
             g_last_provider_resolve_attempt_ms = now_ms;
             g_rt_provider_offset = resolve_offset(known_tex, g_rt_provider_vfunc_index);
         }
 
         if (g_rt_provider_offset == 0) {
+            ++g_provider_resolve_failures;
             return nullptr;
         }
+
+        g_provider_resolve_failures = 0;
     }
 
     return *(IViewportRenderTargetProvider**)((uintptr_t)this + g_rt_provider_offset);
@@ -293,16 +485,54 @@ FSlateResource* FViewportInfo::get_viewport_rt_texture(IViewportRenderTargetProv
 
 FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
     auto resolve_direct_offset = [this]() -> uint32_t {
-        // SHf (UE 5.4.x) has a stable texture-like pointer at +0x2E8 in FSceneViewport.
-        // Keep neighboring offsets for nearby versions/build variants.
-        constexpr std::array<uint32_t, 7> preferred_offsets{
-            0x2E8, 0x2F0, 0x2D8, 0x2C8, 0x268, 0x258, 0x248
+        const bool is_shf = is_shf_executable();
+
+        // SHf's FSceneViewport layout is stable around +0x2E8 (resource refcounted
+        // field in ctor/dtor). Prefer this narrow set and avoid far offsets that
+        // can false-positive into unrelated pointers.
+        static constexpr std::array<uint32_t, 10> shf_offsets{
+            0x2E8, 0x2F0, 0x2E0, 0x2D8, 0x2D0, 0x2C8, 0x2C0, 0x300, 0x308, 0x268
+        };
+        static constexpr std::array<uint32_t, 12> generic_offsets{
+            0x2E8, 0x2F0, 0x2F8, 0x300, 0x308, 0x2E0, 0x2D8, 0x2D0, 0x2C8, 0x2C0, 0x268, 0x258
+        };
+        std::unordered_set<uintptr_t> seen_candidates{};
+
+        const auto try_offset = [&](uint32_t offset) -> bool {
+            uintptr_t raw_ptr = 0;
+            if (!try_read_u64((uintptr_t)this + offset, raw_ptr)) {
+                return false;
+            }
+
+            if (const auto candidate = resolve_direct_texture_candidate(raw_ptr); candidate != nullptr) {
+                const auto candidate_ptr = (uintptr_t)candidate;
+                if (seen_candidates.insert(candidate_ptr).second && is_probable_rhi_object(candidate_ptr)) {
+                    SPDLOG_INFO("Using direct FViewportInfo texture offset: 0x{:x}", offset);
+                    return true;
+                }
+            }
+
+            return false;
         };
 
+        const auto& preferred_offsets = is_shf ? shf_offsets : generic_offsets;
         for (const auto offset : preferred_offsets) {
-            const auto ptr = *(uintptr_t*)((uintptr_t)this + offset);
-            if (is_probable_rhi_object(ptr)) {
-                SPDLOG_INFO("Using direct FViewportInfo texture offset: 0x{:x}", offset);
+            if (try_offset(offset)) {
+                return offset;
+            }
+        }
+
+        // Keep fallback scan bounded. Very wide scans can hit unrelated pointers
+        // and cause unstable offset choices (observed as 0x3E8 on SHf).
+        const auto scan_begin = is_shf ? 0x220u : 0x200u;
+        const auto scan_end = is_shf ? 0x330u : 0x380u;
+        for (uint32_t offset = scan_begin; offset < scan_end; offset += sizeof(void*)) {
+            if (std::find(preferred_offsets.begin(), preferred_offsets.end(), offset) != preferred_offsets.end()) {
+                continue;
+            }
+
+            if (try_offset(offset)) {
+                SPDLOG_INFO("Using scanned FViewportInfo texture offset: 0x{:x}", offset);
                 return offset;
             }
         }
@@ -323,12 +553,8 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
         return nullptr;
     }
 
-    const auto ptr = *(uintptr_t*)((uintptr_t)this + g_direct_texture_offset);
-    if (!is_probable_rhi_object(ptr)) {
-        return nullptr;
-    }
-
-    return (FRHITexture2D*)ptr;
+    const auto raw_ptr = *(uintptr_t*)((uintptr_t)this + g_direct_texture_offset);
+    return resolve_direct_texture_candidate(raw_ptr);
 }
 
 FRHITexture2D*& FSlateResource::get_mutable_resource() {
