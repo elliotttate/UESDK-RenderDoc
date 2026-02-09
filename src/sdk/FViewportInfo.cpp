@@ -6,6 +6,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <spdlog/spdlog.h>
@@ -205,6 +206,49 @@ bool try_read_u64(uintptr_t address, uintptr_t& out_value) {
     }
 }
 
+bool try_has_native_resource(FRHITexture2D* texture) {
+    __try {
+        return texture != nullptr && texture->get_native_resource() != nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool is_viable_rhi_texture(uintptr_t ptr) {
+    if (ptr == 0 || IsBadReadPtr((void*)ptr, sizeof(void*))) {
+        return false;
+    }
+
+    if (is_probable_rhi_object(ptr)) {
+        return true;
+    }
+
+    // SHf can surface wrapped FRHITexture-like pointers that fail the strict
+    // header check. Probe native resource once and cache the result.
+    if (!is_shf_executable()) {
+        return false;
+    }
+
+    static std::mutex s_cache_mutex{};
+    static std::unordered_map<uintptr_t, bool> s_cache{};
+
+    {
+        std::scoped_lock lock{s_cache_mutex};
+        if (const auto it = s_cache.find(ptr); it != s_cache.end()) {
+            return it->second;
+        }
+    }
+
+    const bool valid = try_has_native_resource((FRHITexture2D*)ptr);
+
+    {
+        std::scoped_lock lock{s_cache_mutex};
+        s_cache[ptr] = valid;
+    }
+
+    return valid;
+}
+
 FRHITexture2D* try_resolve_texture_pointer(uintptr_t value) {
     if (value == 0) {
         return nullptr;
@@ -239,13 +283,13 @@ FRHITexture2D* try_resolve_texture_pointer(uintptr_t value) {
     for (size_t i = 0; i < probe_count; ++i) {
         const auto probe = probes[i];
 
-        if (is_probable_rhi_object(probe)) {
+        if (is_viable_rhi_texture(probe)) {
             return (FRHITexture2D*)probe;
         }
 
         if (probe <= (std::numeric_limits<uintptr_t>::max)() - 0x60) {
             uintptr_t referenced_texture = 0;
-            if (try_read_u64(probe + 0x60, referenced_texture) && is_probable_rhi_object(referenced_texture)) {
+            if (try_read_u64(probe + 0x60, referenced_texture) && is_viable_rhi_texture(referenced_texture)) {
                 return (FRHITexture2D*)referenced_texture;
             }
         }
@@ -311,8 +355,9 @@ FRHITexture2D* resolve_direct_texture_candidate(uintptr_t raw_ptr) {
 
         // Some viewport fields point to wrappers (for example FSlateRenderTargetRHI)
         // that contain the FRHI texture pointer in an inner member.
-        if (candidate <= (std::numeric_limits<uintptr_t>::max)() - 0x80) {
-            for (uint32_t offset = sizeof(uintptr_t); offset < 0x80; offset += sizeof(uintptr_t)) {
+        const auto nested_scan_limit = is_shf_executable() ? 0x180u : 0x80u;
+        if (candidate <= (std::numeric_limits<uintptr_t>::max)() - nested_scan_limit) {
+            for (uint32_t offset = sizeof(uintptr_t); offset < nested_scan_limit; offset += sizeof(uintptr_t)) {
                 uintptr_t nested_value = 0;
                 if (!try_read_u64(candidate + offset, nested_value)) {
                     continue;
@@ -320,6 +365,15 @@ FRHITexture2D* resolve_direct_texture_candidate(uintptr_t raw_ptr) {
 
                 if (const auto nested = try_resolve_texture_pointer(nested_value); nested != nullptr) {
                     return nested;
+                }
+
+                // Some wrappers chain one more pointer indirection before
+                // exposing an FRHITexture.
+                uintptr_t nested_indirect = 0;
+                if (try_read_u64(nested_value, nested_indirect)) {
+                    if (const auto nested = try_resolve_texture_pointer(nested_indirect); nested != nullptr) {
+                        return nested;
+                    }
                 }
             }
         }
@@ -347,7 +401,7 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
 
         // Avoid native-resource probing during startup; that path can be very
         // expensive on SHf and is not required to validate a likely FRHI texture.
-        if (direct_texture != nullptr && is_probable_rhi_object((uintptr_t)direct_texture)) {
+        if (direct_texture != nullptr && is_viable_rhi_texture((uintptr_t)direct_texture)) {
             known_tex = direct_texture;
             static std::once_flag s_seed_log_once{};
             std::call_once(s_seed_log_once, []() {
@@ -598,7 +652,7 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
 
             if (const auto candidate = resolve_direct_texture_candidate(raw_ptr); candidate != nullptr) {
                 const auto candidate_ptr = (uintptr_t)candidate;
-                if (seen_candidates.insert(candidate_ptr).second && is_probable_rhi_object(candidate_ptr)) {
+                if (seen_candidates.insert(candidate_ptr).second && is_viable_rhi_texture(candidate_ptr)) {
                     SPDLOG_INFO("Using direct FViewportInfo texture offset: 0x{:x}", offset);
                     return true;
                 }
@@ -644,6 +698,14 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
                     return offset;
                 }
             }
+        }
+
+        if (is_shf) {
+            static std::once_flag s_shf_direct_fallback_log_once{};
+            std::call_once(s_shf_direct_fallback_log_once, []() {
+                SPDLOG_WARN("Failed to resolve direct FViewportInfo texture offset; using SHf fallback offset 0x2F0.");
+            });
+            return 0x2F0;
         }
 
         static std::once_flag s_direct_offset_fail_log_once{};
