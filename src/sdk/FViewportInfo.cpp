@@ -219,15 +219,15 @@ bool is_viable_rhi_texture(uintptr_t ptr) {
         return false;
     }
 
-    if (is_probable_rhi_object(ptr)) {
-        return true;
+    const auto probable_rhi_object = is_probable_rhi_object(ptr);
+
+    if (!is_shf_executable()) {
+        return probable_rhi_object;
     }
 
-    // SHf can surface wrapped FRHITexture-like pointers that fail the strict
-    // header check. Probe native resource once and cache the result.
-    if (!is_shf_executable()) {
-        return false;
-    }
+    // SHf needs a stricter gate here. A handful of low-offset members can look
+    // like FRHI objects but are not safe to treat as the viewport render target.
+    // Only accept candidates that successfully expose a native D3D resource.
 
     static std::mutex s_cache_mutex{};
     static std::unordered_map<uintptr_t, bool> s_cache{};
@@ -239,7 +239,7 @@ bool is_viable_rhi_texture(uintptr_t ptr) {
         }
     }
 
-    const bool valid = try_has_native_resource((FRHITexture2D*)ptr);
+    const bool valid = probable_rhi_object && try_has_native_resource((FRHITexture2D*)ptr);
 
     {
         std::scoped_lock lock{s_cache_mutex};
@@ -635,8 +635,8 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
 
         // SHf's viewport info object keeps RHI-backed resources in the low member
         // range (not the larger FSceneViewport layout offsets).
-        static constexpr std::array<uint32_t, 17> shf_offsets{
-            0xA0, 0xA8, 0x98, 0x90, 0xB0, 0x50,
+        static constexpr std::array<uint32_t, 16> shf_offsets{
+            0xA0, 0xA8, 0x98, 0xB0, 0x50,
             0x2F0, 0x2E8, 0x2E0, 0x2D8, 0x2D0, 0x2C8, 0x2C0, 0x300, 0x308, 0x268, 0x258
         };
         static constexpr std::array<uint32_t, 12> generic_offsets{
@@ -716,9 +716,9 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
         if (is_shf) {
             static std::once_flag s_shf_direct_fallback_log_once{};
             std::call_once(s_shf_direct_fallback_log_once, []() {
-                SPDLOG_WARN("Failed to resolve direct FViewportInfo texture offset; using SHf fallback offset 0xA0.");
+                SPDLOG_WARN("Failed to resolve direct FViewportInfo texture offset for SHf; direct fallback disabled.");
             });
-            return 0xA0;
+            return 0;
         }
 
         static std::once_flag s_direct_offset_fail_log_once{};
