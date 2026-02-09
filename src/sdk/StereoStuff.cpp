@@ -1,3 +1,7 @@
+#include <algorithm>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
@@ -6,6 +10,8 @@
 #include <array>
 #include <spdlog/spdlog.h>
 #include <windows.h>
+#include <d3d11.h>
+#include <d3d12.h>
 
 #include <utility/Module.hpp>
 #include <tracy/Tracy.hpp>
@@ -15,7 +21,7 @@
 #include "Utility.hpp"
 
 namespace {
-using GetNativeResourceFn = void* (*)(const FRHITexture*, void*);
+using GetNativeResourceFn = void* (*)(const FRHITexture*, void*, const FRHITexture*, uint32_t);
 
 constexpr uintptr_t kMaxWrapperScan = 0x400;
 
@@ -33,6 +39,7 @@ struct NativeResourceSelection {
 };
 
 bool try_read_ptr(const void* address, void** out);
+bool is_d3d_resource_ptr(void* candidate);
 
 std::mutex g_native_resource_mutex{};
 std::unordered_map<uintptr_t, NativeResourceSelection> g_native_resource_cache{};
@@ -71,7 +78,9 @@ void* safe_get_native_resource(GetNativeResourceFn func, const FRHITexture* tex,
     }
 
     __try {
-        return func(tex, out);
+        // Pass explicit values for r8/r9 to avoid undefined garbage when probing
+        // entries that use the 4-argument native-resource ABI.
+        return func(tex, out, tex, 0);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         if (had_exception != nullptr) {
             *had_exception = true;
@@ -100,8 +109,11 @@ void* normalize_native_resource_result(void* result, void* out, size_t out_size)
     const auto out_end = out_addr + out_size;
 
     void* out_value = nullptr;
-    if (try_read_ptr(out, &out_value) && out_value != nullptr) {
-        if (result == nullptr) {
+    const bool have_out_value = try_read_ptr(out, &out_value) && out_value != nullptr;
+    const bool out_is_d3d_resource = have_out_value && is_d3d_resource_ptr(out_value);
+
+    if (result == nullptr) {
+        if (out_is_d3d_resource) {
             static bool logged_out_param_null = false;
             if (!logged_out_param_null) {
                 SPDLOG_INFO("GetNativeResource returned nullptr; using out param value");
@@ -109,11 +121,12 @@ void* normalize_native_resource_result(void* result, void* out, size_t out_size)
             }
             return out_value;
         }
+
+        return nullptr;
     }
 
     if (result_addr >= out_addr && result_addr + sizeof(void*) <= out_end) {
-        void* out_value = nullptr;
-        if (try_read_ptr(out, &out_value)) {
+        if (out_is_d3d_resource) {
             static bool logged_out_param = false;
             if (!logged_out_param) {
                 SPDLOG_INFO("GetNativeResource returned out param pointer; using out value");
@@ -121,6 +134,10 @@ void* normalize_native_resource_result(void* result, void* out, size_t out_size)
             }
             return out_value;
         }
+
+        // Some RHI implementations return the output buffer itself. Keep the
+        // original pointer unless the out param is a verified D3D resource.
+        return result;
     }
 
     return result;
@@ -151,6 +168,29 @@ bool is_d3d_module(std::string_view module_path_lower) {
         module_path_lower.ends_with("d3d11on12.dll");
 }
 
+bool supports_resource_iid(void* candidate, REFIID iid) {
+    if (candidate == nullptr || IsBadReadPtr(candidate, sizeof(void*))) {
+        return false;
+    }
+
+    auto* unknown = static_cast<IUnknown*>(candidate);
+    void* iface = nullptr;
+    HRESULT hr = E_FAIL;
+
+    __try {
+        hr = unknown->QueryInterface(iid, &iface);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+
+    if (SUCCEEDED(hr) && iface != nullptr) {
+        static_cast<IUnknown*>(iface)->Release();
+        return true;
+    }
+
+    return false;
+}
+
 bool is_d3d_resource_ptr(void* candidate) {
     if (candidate == nullptr || IsBadReadPtr(candidate, sizeof(void*))) {
         return false;
@@ -177,7 +217,34 @@ bool is_d3d_resource_ptr(void* candidate) {
 
     auto module_path_lower = std::string(*module_path);
     std::transform(module_path_lower.begin(), module_path_lower.end(), module_path_lower.begin(), ::tolower);
-    return is_d3d_module(module_path_lower);
+
+    if (!is_d3d_module(module_path_lower)) {
+        return false;
+    }
+
+    const bool is_d3d12_like =
+        module_path_lower.ends_with("d3d12.dll") ||
+        module_path_lower.ends_with("d3d12core.dll") ||
+        module_path_lower.ends_with("d3d12sdklayers.dll");
+    const bool is_d3d11_like =
+        module_path_lower.ends_with("d3d11.dll") ||
+        module_path_lower.ends_with("d3d11_1sdklayers.dll") ||
+        module_path_lower.ends_with("d3d11_2sdklayers.dll") ||
+        module_path_lower.ends_with("d3d11_3sdklayers.dll") ||
+        module_path_lower.ends_with("d3d11on12.dll");
+
+    if (is_d3d12_like && supports_resource_iid(candidate, __uuidof(ID3D12Resource))) {
+        return true;
+    }
+
+    if (is_d3d11_like && supports_resource_iid(candidate, __uuidof(ID3D11Resource))) {
+        return true;
+    }
+
+    // When module resolution returns an edge module (e.g. dxgi), still require
+    // one of the resource interfaces to avoid accepting arbitrary COM objects.
+    return supports_resource_iid(candidate, __uuidof(ID3D12Resource)) ||
+        supports_resource_iid(candidate, __uuidof(ID3D11Resource));
 }
 
 std::optional<uintptr_t> find_d3d_resource_offset(void* returned_object) {
@@ -191,33 +258,7 @@ std::optional<uintptr_t> find_d3d_resource_offset(void* returned_object) {
             continue;
         }
 
-        if (potential_resource == nullptr || IsBadReadPtr(potential_resource, sizeof(void*))) {
-            continue;
-        }
-
-        void* potential_vtable = nullptr;
-        if (!try_read_ptr(potential_resource, &potential_vtable)) {
-            continue;
-        }
-
-        if (potential_vtable == nullptr || IsBadReadPtr(potential_vtable, sizeof(void*))) {
-            continue;
-        }
-
-        const auto module_within = utility::get_module_within(potential_vtable);
-        if (!module_within) {
-            continue;
-        }
-
-        const auto module_path = utility::get_module_path(*module_within);
-        if (!module_path) {
-            continue;
-        }
-
-        auto module_path_lower = std::string(*module_path);
-        std::transform(module_path_lower.begin(), module_path_lower.end(), module_path_lower.begin(), ::tolower);
-
-        if (is_d3d_module(module_path_lower)) {
+        if (potential_resource != nullptr && is_d3d_resource_ptr(potential_resource)) {
             return offset;
         }
     }
@@ -257,7 +298,7 @@ void* FRHITexture::get_native_resource() const {
         return nullptr;
     }
 
-    auto vtable = reinterpret_cast<void* (**)(const FRHITexture*, void*)>(vtable_raw);
+    auto vtable = reinterpret_cast<GetNativeResourceFn*>(vtable_raw);
     if (IsBadReadPtr(vtable, sizeof(void*))) {
         SPDLOG_ERROR("FRHITexture vtable is unreadable");
         return nullptr;
@@ -420,8 +461,7 @@ void* FRHITexture::get_native_resource() const {
                 SPDLOG_INFO(" Vtable: {:x} (could not detect module)", (uintptr_t)vtable);
             }
 
-            std::optional<int> first_index_that_wasnt_self{};
-            std::unordered_set<uintptr_t> seen_vtables{};
+            std::unordered_set<uintptr_t> seen_functions{};
 
             // Start at 1 to skip over the destructor.
             // Start at 2 to skip over some weird function that also calls the destructor.
@@ -430,10 +470,10 @@ void* FRHITexture::get_native_resource() const {
             for (auto i = 2; i < 15; ++i) {
                 SPDLOG_INFO(" Examining index {}", i);
 
-                const auto addr_of_func = (uintptr_t)&vtable[i];
                 const auto func = vtable[i];
+                const auto func_addr = reinterpret_cast<uintptr_t>(func);
 
-                if (seen_vtables.contains(addr_of_func) || func == nullptr) {
+                if (func == nullptr || seen_functions.contains(func_addr)) {
                     reached_end = true;
                     break;
                 }
@@ -443,6 +483,8 @@ void* FRHITexture::get_native_resource() const {
                     reached_end = true;
                     break;
                 }
+
+                seen_functions.insert(func_addr);
 
                 // Pass in dummy data in-case the function has an out parameter
                 // so we don't cause a segfault.
@@ -460,7 +502,15 @@ void* FRHITexture::get_native_resource() const {
                 void* out_direct = find_d3d_resource_ptr_in_buffer(&filler_data, sizeof(filler_data));
                 potential_resource = normalize_native_resource_result(potential_resource, &filler_data, sizeof(filler_data));
 
-                evaluate_candidate(i, potential_resource, out_value, out_direct, false);
+                void* candidate_for_eval = potential_resource;
+                if (candidate_for_eval != nullptr && !IsBadReadPtr(candidate_for_eval, sizeof(void*))) {
+                    void* candidate_vtable = nullptr;
+                    if (try_read_ptr(candidate_for_eval, &candidate_vtable) && candidate_vtable == vtable) {
+                        candidate_for_eval = nullptr;
+                    }
+                }
+
+                evaluate_candidate(i, candidate_for_eval, out_value, out_direct, false);
 
                 if (potential_resource == nullptr || IsBadReadPtr(potential_resource, sizeof(void*))) {
                     continue;
@@ -484,13 +534,6 @@ void* FRHITexture::get_native_resource() const {
                     continue;
                 }
 
-                seen_vtables.insert((uintptr_t)potential_vtable);
-                
-                if (potential_vtable != vtable && !first_index_that_wasnt_self) {
-                    first_index_that_wasnt_self = i;
-                    SPDLOG_INFO(" First index that wasn't self: {}", i);
-                }
-
                 if (potential_vtable == vtable) {
                     SPDLOG_INFO(" Index {} returned a pointer with the same vtable as the FRHITexture", i);
                     continue;
@@ -505,13 +548,11 @@ void* FRHITexture::get_native_resource() const {
 
                 // Standard path for semi-newer UE versions
                 if (is_d3d_module(module_path_lower)) {
-                    evaluate_candidate(i, potential_resource, out_value, out_direct, false);
                     continue;
                 }
 
                 const auto returned_object = potential_resource;
                 if (auto wrapper_offset = find_d3d_resource_offset(returned_object)) {
-                    evaluate_candidate(i, potential_resource, out_value, out_direct, false);
                     continue;
                 }
             }
@@ -532,14 +573,6 @@ void* FRHITexture::get_native_resource() const {
                         best_candidate.kind == CandidateKind::Wrapper ? "wrapper" : "none");
                 }
 
-                return selection;
-            }
-
-            if (reached_end && first_index_that_wasnt_self) {
-                SPDLOG_INFO("Reached the end of the vtable, falling back to first index that wasn't self: {}", *first_index_that_wasnt_self);
-                selection.index = *first_index_that_wasnt_self;
-                selection.kind = CandidateKind::None;
-                selection.wrapper_offset.reset();
                 return selection;
             }
 
@@ -592,7 +625,9 @@ void* FRHITexture::get_native_resource() const {
 
     if (selection.kind == CandidateKind::Wrapper && selection.wrapper_offset) {
         void* wrapped = nullptr;
-        if (try_read_ptr(reinterpret_cast<uint8_t*>(result) + *selection.wrapper_offset, &wrapped)) {
+        if (try_read_ptr(reinterpret_cast<uint8_t*>(result) + *selection.wrapper_offset, &wrapped)
+            && wrapped != nullptr
+            && is_d3d_resource_ptr(wrapped)) {
             result = wrapped;
         } else {
             result = nullptr;
@@ -601,19 +636,6 @@ void* FRHITexture::get_native_resource() const {
 
     if (result == nullptr) {
         return nullptr;
-    }
-
-    if (selection.kind != CandidateKind::Wrapper && !is_d3d_resource_ptr(result)) {
-        if (auto wrapper_offset = find_d3d_resource_offset(result)) {
-            void* wrapped = nullptr;
-            if (try_read_ptr(reinterpret_cast<uint8_t*>(result) + *wrapper_offset, &wrapped)) {
-                selection.kind = CandidateKind::Wrapper;
-                selection.wrapper_offset = *wrapper_offset;
-                result = wrapped;
-                std::scoped_lock lock(g_native_resource_mutex);
-                g_native_resource_cache[vtable_key] = selection;
-            }
-        }
     }
 
     if (!is_d3d_resource_ptr(result)) {
