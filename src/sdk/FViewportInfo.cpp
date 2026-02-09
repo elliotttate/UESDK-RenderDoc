@@ -515,10 +515,25 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
             return false;
         };
 
-        const auto& preferred_offsets = is_shf ? shf_offsets : generic_offsets;
-        for (const auto offset : preferred_offsets) {
-            if (try_offset(offset)) {
-                return offset;
+        const auto is_preferred_offset = [&](uint32_t candidate_offset) -> bool {
+            if (is_shf) {
+                return std::find(shf_offsets.begin(), shf_offsets.end(), candidate_offset) != shf_offsets.end();
+            }
+
+            return std::find(generic_offsets.begin(), generic_offsets.end(), candidate_offset) != generic_offsets.end();
+        };
+
+        if (is_shf) {
+            for (const auto offset : shf_offsets) {
+                if (try_offset(offset)) {
+                    return offset;
+                }
+            }
+        } else {
+            for (const auto offset : generic_offsets) {
+                if (try_offset(offset)) {
+                    return offset;
+                }
             }
         }
 
@@ -527,7 +542,7 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
         const auto scan_begin = is_shf ? 0x220u : 0x200u;
         const auto scan_end = is_shf ? 0x330u : 0x380u;
         for (uint32_t offset = scan_begin; offset < scan_end; offset += sizeof(void*)) {
-            if (std::find(preferred_offsets.begin(), preferred_offsets.end(), offset) != preferred_offsets.end()) {
+            if (is_preferred_offset(offset)) {
                 continue;
             }
 
