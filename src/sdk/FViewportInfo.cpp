@@ -48,6 +48,16 @@ bool is_shf_executable() {
     return cached;
 }
 
+constexpr std::array<uint32_t, 16> k_shf_direct_texture_offsets{
+    0xA0, 0xA8, 0x98, 0xB0, 0x50,
+    0x2F0, 0x2E8, 0x2E0, 0x2D8, 0x2D0, 0x2C8, 0x2C0, 0x300, 0x308, 0x268, 0x258
+};
+
+bool is_shf_preferred_direct_texture_offset(uint32_t offset) {
+    return std::find(k_shf_direct_texture_offsets.begin(), k_shf_direct_texture_offsets.end(), offset) !=
+        k_shf_direct_texture_offsets.end();
+}
+
 bool has_valid_rhi_header(uintptr_t ptr) {
     __try {
         const auto ref_count = *(int32_t*)(ptr + 0x8);
@@ -388,6 +398,7 @@ namespace sdk {
 static uint32_t g_rt_provider_vfunc_index = 0;
 static uint32_t g_rt_provider_offset = 0;
 static uint32_t g_direct_texture_offset = 0;
+static bool g_direct_texture_offset_from_scan = false;
 static uint64_t g_last_provider_resolve_attempt_ms = 0;
 static uint64_t g_last_provider_call_exception_ms = 0;
 static uint32_t g_provider_resolve_failures = 0;
@@ -401,7 +412,11 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
 
         // Avoid native-resource probing during startup; that path can be very
         // expensive on SHf and is not required to validate a likely FRHI texture.
-        if (direct_texture != nullptr && is_viable_rhi_texture((uintptr_t)direct_texture)) {
+        const bool allow_shf_direct_seed = !is_shf_executable() ||
+            (g_direct_texture_offset != 0 && !g_direct_texture_offset_from_scan &&
+                is_shf_preferred_direct_texture_offset(g_direct_texture_offset));
+
+        if (allow_shf_direct_seed && direct_texture != nullptr && is_viable_rhi_texture((uintptr_t)direct_texture)) {
             known_tex = direct_texture;
             static std::once_flag s_seed_log_once{};
             std::call_once(s_seed_log_once, []() {
@@ -410,10 +425,9 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
         }
     }
 
-    // Most games should not brute-force provider scanning without a texture
-    // anchor. SHf needs this fallback because direct texture offset discovery can
-    // legitimately lag behind startup.
-    const bool allow_anchorless_probe = is_shf_executable();
+    // Provider probing without a known texture is unstable on SHf and can pick a
+    // wrong FSlateResource field offset. Require a texture anchor there.
+    const bool allow_anchorless_probe = !is_shf_executable();
     if (known_tex == nullptr && !allow_anchorless_probe) {
         return nullptr;
     }
@@ -509,7 +523,7 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
 
             // Some games do not expose a stable known texture for matching. When
             // we can still resolve any plausible texture field, use that offset.
-            if (first_resolved_texture != nullptr) {
+            if (!is_shf_executable() && first_resolved_texture != nullptr) {
                 if (known_tex != nullptr && first_resolved_texture != known_tex) {
                     SPDLOG_INFO(
                         "  Falling back to first resolved FSlateResource texture field at 0x{:x} (known_tex mismatch).",
@@ -633,12 +647,6 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
     auto resolve_direct_offset = [this]() -> uint32_t {
         const bool is_shf = is_shf_executable();
 
-        // SHf's viewport info object keeps RHI-backed resources in the low member
-        // range (not the larger FSceneViewport layout offsets).
-        static constexpr std::array<uint32_t, 16> shf_offsets{
-            0xA0, 0xA8, 0x98, 0xB0, 0x50,
-            0x2F0, 0x2E8, 0x2E0, 0x2D8, 0x2D0, 0x2C8, 0x2C0, 0x300, 0x308, 0x268, 0x258
-        };
         static constexpr std::array<uint32_t, 12> generic_offsets{
             0x2E8, 0x2F0, 0x2F8, 0x300, 0x308, 0x2E0, 0x2D8, 0x2D0, 0x2C8, 0x2C0, 0x268, 0x258
         };
@@ -648,6 +656,13 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
             uintptr_t raw_ptr = 0;
             if (!try_read_u64((uintptr_t)this + offset, raw_ptr)) {
                 return false;
+            }
+
+            if (is_shf) {
+                uintptr_t raw_ptr_second = 0;
+                if (!try_read_u64((uintptr_t)this + offset, raw_ptr_second) || raw_ptr_second != raw_ptr) {
+                    return false;
+                }
             }
 
             if (const auto candidate = resolve_direct_texture_candidate(raw_ptr); candidate != nullptr) {
@@ -663,62 +678,48 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
 
         const auto is_preferred_offset = [&](uint32_t candidate_offset) -> bool {
             if (is_shf) {
-                return std::find(shf_offsets.begin(), shf_offsets.end(), candidate_offset) != shf_offsets.end();
+                return is_shf_preferred_direct_texture_offset(candidate_offset);
             }
 
             return std::find(generic_offsets.begin(), generic_offsets.end(), candidate_offset) != generic_offsets.end();
         };
 
         if (is_shf) {
-            for (const auto offset : shf_offsets) {
+            for (const auto offset : k_shf_direct_texture_offsets) {
                 if (try_offset(offset)) {
+                    g_direct_texture_offset_from_scan = false;
                     return offset;
                 }
             }
-        } else {
-            for (const auto offset : generic_offsets) {
-                if (try_offset(offset)) {
-                    return offset;
-                }
+            static std::once_flag s_shf_direct_fallback_log_once{};
+            std::call_once(s_shf_direct_fallback_log_once, []() {
+                SPDLOG_WARN("Failed to resolve direct FViewportInfo texture offset for SHf; direct fallback disabled.");
+            });
+            g_direct_texture_offset_from_scan = false;
+            return 0;
+        }
+
+        for (const auto offset : generic_offsets) {
+            if (try_offset(offset)) {
+                g_direct_texture_offset_from_scan = false;
+                return offset;
             }
         }
 
         // Keep fallback scan bounded. Very wide scans can hit unrelated pointers
         // and cause unstable offset choices.
-        if (is_shf) {
-            const auto scan_begin = 0x40u;
-            const auto scan_end = 0x1C0u;
-            for (uint32_t offset = scan_begin; offset < scan_end; offset += sizeof(void*)) {
-                if (is_preferred_offset(offset)) {
-                    continue;
-                }
-
-                if (try_offset(offset)) {
-                    SPDLOG_INFO("Using scanned SHf FViewportInfo texture offset: 0x{:x}", offset);
-                    return offset;
-                }
+        const auto scan_begin = 0x200u;
+        const auto scan_end = 0x380u;
+        for (uint32_t offset = scan_begin; offset < scan_end; offset += sizeof(void*)) {
+            if (is_preferred_offset(offset)) {
+                continue;
             }
-        } else {
-            const auto scan_begin = 0x200u;
-            const auto scan_end = 0x380u;
-            for (uint32_t offset = scan_begin; offset < scan_end; offset += sizeof(void*)) {
-                if (is_preferred_offset(offset)) {
-                    continue;
-                }
 
-                if (try_offset(offset)) {
-                    SPDLOG_INFO("Using scanned FViewportInfo texture offset: 0x{:x}", offset);
-                    return offset;
-                }
+            if (try_offset(offset)) {
+                SPDLOG_INFO("Using scanned FViewportInfo texture offset: 0x{:x}", offset);
+                g_direct_texture_offset_from_scan = true;
+                return offset;
             }
-        }
-
-        if (is_shf) {
-            static std::once_flag s_shf_direct_fallback_log_once{};
-            std::call_once(s_shf_direct_fallback_log_once, []() {
-                SPDLOG_WARN("Failed to resolve direct FViewportInfo texture offset for SHf; direct fallback disabled.");
-            });
-            return 0;
         }
 
         static std::once_flag s_direct_offset_fail_log_once{};
@@ -726,6 +727,7 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
             SPDLOG_WARN("Failed to resolve direct FViewportInfo texture offset from preferred candidates.");
         });
 
+        g_direct_texture_offset_from_scan = false;
         return 0;
     };
 
@@ -737,8 +739,22 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
         return nullptr;
     }
 
-    const auto raw_ptr = *(uintptr_t*)((uintptr_t)this + g_direct_texture_offset);
-    return resolve_direct_texture_candidate(raw_ptr);
+    uintptr_t raw_ptr = 0;
+    if (!try_read_u64((uintptr_t)this + g_direct_texture_offset, raw_ptr)) {
+        g_direct_texture_offset = 0;
+        g_direct_texture_offset_from_scan = false;
+        return nullptr;
+    }
+
+    auto* texture = resolve_direct_texture_candidate(raw_ptr);
+
+    if (texture == nullptr || !is_viable_rhi_texture((uintptr_t)texture)) {
+        g_direct_texture_offset = 0;
+        g_direct_texture_offset_from_scan = false;
+        return nullptr;
+    }
+
+    return texture;
 }
 
 FRHITexture2D*& FSlateResource::get_mutable_resource() {

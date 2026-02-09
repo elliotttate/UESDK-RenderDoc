@@ -1,5 +1,8 @@
 #include <spdlog/spdlog.h>
 
+#include <array>
+#include <algorithm>
+
 #include <utility/Scan.hpp>
 #include <tracy/Tracy.hpp>
 
@@ -36,12 +39,53 @@ std::optional<uintptr_t> locate_draw_window_renderthread_fn_alternate() {
             ref = utility::find_function_from_string_ref(module, L"SlateOutputTexture", true);
         }
 
-        if (ref) {
-            const auto func = utility::find_function_start_with_call(*ref);
+        const auto looks_like_sane_target = [](uintptr_t candidate) -> bool {
+            size_t distance_to_ret = 0;
 
-            if (func) {
-                SPDLOG_INFO("Found SlateRHIRenderer::DrawWindow_RenderThread at {:x}", *func);
-                return func;
+            utility::exhaustive_decode((uint8_t*)candidate, 1000, [&](utility::ExhaustionContext& ctx) -> utility::ExhaustionResult {
+                ++distance_to_ret;
+
+                if (ctx.instrux.BranchInfo.IsBranch && std::string_view{ctx.instrux.Mnemonic}.starts_with("CALL")) {
+                    return utility::ExhaustionResult::STEP_OVER;
+                }
+
+                return utility::ExhaustionResult::CONTINUE;
+            });
+
+            // Alternate scan should only hook a substantial function body.
+            // Small wrappers often resolve to the wrong Slate entry point.
+            if (distance_to_ret < 120u) {
+                return false;
+            }
+
+            if (const auto slate3d = locate_draw_window_to_target_renderthread_fn(); slate3d.has_value()) {
+                const auto delta = (candidate > *slate3d) ? (candidate - *slate3d) : (*slate3d - candidate);
+                if (delta <= 0x2000) {
+                    return false;
+                }
+            }
+
+            return true;
+        };
+
+        if (ref) {
+            const std::array<std::optional<uintptr_t>, 2> candidates{
+                utility::find_function_start(*ref),
+                utility::find_function_start_with_call(*ref)
+            };
+
+            for (const auto& candidate : candidates) {
+                if (!candidate) {
+                    continue;
+                }
+
+                if (!looks_like_sane_target(*candidate)) {
+                    SPDLOG_WARN("Rejecting alternate Slate draw candidate {:x} (failed sanity checks).", *candidate);
+                    continue;
+                }
+
+                SPDLOG_INFO("Found SlateRHIRenderer::DrawWindow_RenderThread at {:x}", *candidate);
+                return candidate;
             }
         }
 
