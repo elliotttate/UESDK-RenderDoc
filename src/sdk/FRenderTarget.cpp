@@ -2,9 +2,170 @@
 
 #include <Windows.h>
 
+#include <algorithm>
+#include <limits>
+#include <string_view>
+
+#include <utility/Module.hpp>
 #include <utility/Scan.hpp>
 
 #include "FRenderTarget.hpp"
+
+namespace {
+uintptr_t resolve_jmp_target(uintptr_t fn) {
+    auto current = fn;
+
+    for (uint32_t depth = 0; depth < 6; ++depth) {
+        if (current == 0 || IsBadReadPtr((void*)current, 16)) {
+            break;
+        }
+
+        const auto ix = utility::decode_one((uint8_t*)current);
+        if (!ix) {
+            break;
+        }
+
+        const auto mnemonic = std::string_view{ix->Mnemonic};
+        if (!mnemonic.starts_with("JMP")) {
+            break;
+        }
+
+        const auto resolved = utility::resolve_instruction(current);
+        if (!resolved || resolved->addr == 0 || resolved->addr == current || IsBadReadPtr((void*)resolved->addr, 16)) {
+            break;
+        }
+
+        current = resolved->addr;
+    }
+
+    return current;
+}
+
+int score_getter_shape(uintptr_t fn, std::optional<int32_t>& out_disp) {
+    if (fn == 0 || IsBadReadPtr((void*)fn, 16)) {
+        return (std::numeric_limits<int>::min)();
+    }
+
+    int score = 0;
+    bool found_getter_mov = false;
+    auto ip = fn;
+
+    for (uint32_t step = 0; step < 12; ++step) {
+        const auto ix = utility::decode_one((uint8_t*)ip);
+        if (!ix) {
+            break;
+        }
+
+        const auto mnemonic = std::string_view{ix->Mnemonic};
+        const auto writes_mem = ix->Operands[0].Type == ND_OP_MEM;
+
+        if (writes_mem) {
+            score -= 40;
+        }
+
+        if (mnemonic.starts_with("CALL")) {
+            score -= 120;
+            break;
+        }
+
+        if (mnemonic.starts_with("MOV") || mnemonic.starts_with("LEA")) {
+            if (ix->Operands[0].Type == ND_OP_REG &&
+                ix->Operands[0].Info.Register.Reg == NDR_RAX &&
+                ix->Operands[1].Type == ND_OP_MEM &&
+                ix->Operands[1].Info.Memory.HasBase &&
+                ix->Operands[1].Info.Memory.Base == NDR_RCX)
+            {
+                found_getter_mov = true;
+                score += 120;
+
+                if (ix->Operands[1].Info.Memory.HasDisp) {
+                    out_disp = static_cast<int32_t>(ix->Operands[1].Info.Memory.Disp);
+                    score += 20;
+                }
+            }
+        }
+
+        if (ix->Instruction == ND_INS_RETN) {
+            score += found_getter_mov ? 30 : -20;
+            break;
+        }
+
+        if (ip > (std::numeric_limits<uintptr_t>::max)() - ix->Length) {
+            break;
+        }
+
+        ip += ix->Length;
+    }
+
+    return score;
+}
+
+int score_runtime_probe(const sdk::FRenderTarget* rt, uintptr_t fn) {
+    using ProbeFn = FRHITexture2D** (*)(const sdk::FRenderTarget*, void*, void*, void*);
+
+    uint8_t scratch[0x80]{};
+    FRHITexture2D** texture_ref = nullptr;
+
+    __try {
+        texture_ref = ((ProbeFn)fn)(rt, scratch, scratch, scratch);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -300;
+    }
+
+    if (texture_ref == nullptr) {
+        return -30;
+    }
+
+    if (IsBadReadPtr(texture_ref, sizeof(void*))) {
+        return -220;
+    }
+
+    int score = 20;
+    auto* texture = *texture_ref;
+
+    if (texture == nullptr) {
+        // Null may still be valid (for example before first render).
+        return score + 5;
+    }
+
+    const auto texture_ptr = (uintptr_t)texture;
+    if (texture_ptr < 0x10000 || IsBadReadPtr((void*)texture_ptr, sizeof(void*))) {
+        return -160;
+    }
+
+    score += 30;
+
+    uintptr_t vtable = 0;
+    __try {
+        vtable = *(uintptr_t*)texture_ptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -160;
+    }
+
+    if (vtable == 0 || IsBadReadPtr((void*)vtable, sizeof(void*))) {
+        return -140;
+    }
+
+    score += 25;
+
+    if (utility::get_module_within((uintptr_t)vtable).has_value()) {
+        score += 20;
+    }
+
+    __try {
+        auto* native = texture->get_native_resource();
+        if (native != nullptr && native != reinterpret_cast<void*>(-1)) {
+            score += 120;
+        } else {
+            score += 10;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        score -= 30;
+    }
+
+    return score;
+}
+}
 
 namespace sdk {
 void FRenderTarget::update_offsets(const FRenderTarget* rt) {
@@ -66,49 +227,73 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
 
     SPDLOG_INFO("Attempting to find FRenderTarget::GetRenderTargetTexture vtable index");
 
-    // Skip the destructor
-    for (uint32_t i = 1; i <= 6; ++i) try {
+    int best_score = (std::numeric_limits<int>::min)();
+    uint32_t best_index = 0;
+    uintptr_t best_fn = 0;
+    std::optional<int32_t> best_disp{};
+
+    // Skip destructor slots and probe a larger range.
+    for (uint32_t i = 1; i <= 48; ++i) try {
         const auto fn = (*(uintptr_t**)rt)[i];
 
         if (fn == 0 || IsBadReadPtr((void*)fn, sizeof(void*))) {
-            break; // We've gone too far
-        }
-
-        // Literally just look for a lea rax, [rcx + ?] instruction
-        // This might be kind of naive, we could do a deeper scan, but should work on UE5.
-        const auto decoded = utility::decode_one((uint8_t*)fn);
-
-        if (!decoded) {
-            break; // We've gone too far
-        }
-
-        if (!std::string_view{decoded->Mnemonic}.starts_with("LEA")) {
             continue;
         }
 
-        // The lea reg part
-        if (decoded->Operands[0].Type != ND_OP_REG || decoded->Operands[0].Info.Register.Reg != NDR_RAX) {
+        const auto resolved_fn = resolve_jmp_target(fn);
+        std::optional<int32_t> disp{};
+        const auto shape_score = score_getter_shape(resolved_fn, disp);
+
+        if (shape_score < 60) {
             continue;
         }
 
-        // The memory part
-        if (decoded->Operands[1].Type != ND_OP_MEM || !decoded->Operands[1].Info.Memory.HasBase || decoded->Operands[1].Info.Memory.Base != NDR_RCX) {
-            continue;
+        const auto probe_score = score_runtime_probe(rt, resolved_fn);
+        const auto total_score = shape_score + probe_score;
+
+        SPDLOG_INFO(
+            "  FRenderTarget::GetRenderTargetTexture candidate vtable[{}]: shape={} probe={} total={} disp={}",
+            i,
+            shape_score,
+            probe_score,
+            total_score,
+            disp.has_value() ? std::to_string(*disp) : std::string{"n/a"}
+        );
+
+        if (total_score > best_score) {
+            best_score = total_score;
+            best_index = i;
+            best_fn = resolved_fn;
+            best_disp = disp;
         }
 
-        // The offset/displacement
-        if (!decoded->Operands[1].Info.Memory.HasDisp) {
-            continue;
+        // Strong confidence threshold.
+        if (probe_score >= 180 || total_score >= 260) {
+            SPDLOG_INFO("Found FRenderTarget::GetRenderTargetTexture vtable index: {} (shape {} probe {} total {})", i, shape_score, probe_score, total_score);
+            s_get_render_target_texture_index = i;
+            return true;
         }
-
-        SPDLOG_INFO("Found FRenderTarget::GetRenderTargetTexture vtable index: {}", i);
-        s_get_render_target_texture_index = i;
-        return true;
     } catch(...) {
 
     }
 
-    SPDLOG_WARN("Failed to find FRenderTarget::GetRenderTargetTexture vtable index, defaulting to 1");
+    // Keep a softer fallback before forcing index 1.
+    if (best_index != 0 && best_score >= 80) {
+        SPDLOG_WARN(
+            "Using best-effort FRenderTarget::GetRenderTargetTexture vtable index {} (score {}, fn {:x}, disp {}).",
+            best_index,
+            best_score,
+            best_fn,
+            best_disp.has_value() ? std::to_string(*best_disp) : std::string{"n/a"}
+        );
+        s_get_render_target_texture_index = best_index;
+        return true;
+    }
+
+    SPDLOG_WARN(
+        "Failed to find FRenderTarget::GetRenderTargetTexture vtable index (best score {}), defaulting to 1",
+        best_score
+    );
     s_get_render_target_texture_index = 1;
 
     return false;
