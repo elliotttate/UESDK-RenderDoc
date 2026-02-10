@@ -3,6 +3,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <string_view>
 
@@ -12,6 +13,22 @@
 #include "FRenderTarget.hpp"
 
 namespace {
+bool is_shf_executable() {
+    static const bool cached = []() {
+        const auto path = utility::get_module_path(utility::get_executable());
+
+        if (!path) {
+            return false;
+        }
+
+        auto lowered = *path;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), ::tolower);
+        return lowered.find("shf-win64-shipping.exe") != std::string::npos;
+    }();
+
+    return cached;
+}
+
 uintptr_t resolve_jmp_target(uintptr_t fn) {
     auto current = fn;
 
@@ -241,14 +258,17 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
         return false;
     }
 
-    SPDLOG_INFO("Attempting to find FRenderTarget::GetRenderTargetTexture vtable index");
+    static std::atomic<uint64_t> s_last_scan_tick{0};
 
-    static uint64_t s_last_scan_tick{};
     const auto now = GetTickCount64();
-    if (s_last_scan_tick != 0 && (now - s_last_scan_tick) < 1000) {
+    const auto last_tick = s_last_scan_tick.load(std::memory_order_relaxed);
+
+    if (last_tick != 0 && (now - last_tick) < 1000) {
         return false;
     }
-    s_last_scan_tick = now;
+
+    s_last_scan_tick.store(now, std::memory_order_relaxed);
+    SPDLOG_INFO("Attempting to find FRenderTarget::GetRenderTargetTexture vtable index");
 
     int best_score = (std::numeric_limits<int>::min)();
     int best_probe = (std::numeric_limits<int>::min)();
@@ -292,8 +312,16 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
             best_disp = disp;
         }
 
-        // Strong confidence threshold.
-        if (probe_score >= 160 || (probe_score >= 120 && total_score >= 220)) {
+        const bool strong_confidence = probe_score >= 160 || (probe_score >= 120 && total_score >= 220);
+        const bool shf_confidence =
+            is_shf_executable() &&
+            probe_score >= 40 &&
+            total_score >= 170 &&
+            disp.has_value() &&
+            *disp >= 0x200 &&
+            *disp <= 0x400;
+
+        if (strong_confidence || shf_confidence) {
             SPDLOG_INFO("Found FRenderTarget::GetRenderTargetTexture vtable index: {} (shape {} probe {} total {})", i, shape_score, probe_score, total_score);
             s_get_render_target_texture_index = i;
             return true;
@@ -303,7 +331,15 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
     }
 
     // Keep a softer fallback when runtime validation is decent.
-    if (best_index != 0 && best_probe >= 80) {
+    const bool shf_soft_fallback =
+        is_shf_executable() &&
+        best_probe >= 40 &&
+        best_score >= 160 &&
+        best_disp.has_value() &&
+        *best_disp >= 0x200 &&
+        *best_disp <= 0x400;
+
+    if (best_index != 0 && (best_probe >= 80 || shf_soft_fallback)) {
         SPDLOG_WARN(
             "Using best-effort FRenderTarget::GetRenderTargetTexture vtable index {} (probe {}, total {}, fn {:x}, disp {}).",
             best_index,
