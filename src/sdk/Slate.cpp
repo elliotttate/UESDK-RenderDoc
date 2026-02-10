@@ -2,6 +2,8 @@
 
 #include <array>
 #include <algorithm>
+#include <vector>
+#include <limits>
 
 #include <utility/Scan.hpp>
 #include <tracy/Tracy.hpp>
@@ -181,29 +183,153 @@ std::optional<uintptr_t> locate_draw_window_to_target_renderthread_fn() {
             return std::nullopt;
         }
 
-        // SHf/UE5.4 path tends to carry this literal in the function body.
-        auto ref = utility::find_function_from_string_ref(module, L"SlateRenderToTarget", true);
+        const auto get_distance_to_ret = [](uintptr_t addr) -> size_t {
+            size_t distance_to_ret = 0;
 
-        // Fallback marker for nearby rendering flow.
-        if (!ref) {
-            SPDLOG_INFO("Failed to find SlateRenderToTarget, trying Slate3D");
-            ref = utility::find_function_from_string_ref(module, L"Slate3D", true);
-        }
+            utility::exhaustive_decode((uint8_t*)addr, 1000, [&](utility::ExhaustionContext& ctx) -> utility::ExhaustionResult {
+                ++distance_to_ret;
 
-        if (!ref) {
-            SPDLOG_ERROR("Failed to locate Slate3DRenderer::DrawWindowToTarget_RenderThread");
+                // Calls can branch into unrelated regions; treat them as stepped-over blocks.
+                if (ctx.instrux.BranchInfo.IsBranch && std::string_view{ctx.instrux.Mnemonic}.starts_with("CALL")) {
+                    return utility::ExhaustionResult::STEP_OVER;
+                }
+
+                return utility::ExhaustionResult::CONTINUE;
+            });
+
+            return distance_to_ret;
+        };
+
+        const auto gather_displacement_refs = [&](std::wstring_view marker) -> std::vector<uintptr_t> {
+            std::vector<uintptr_t> refs{};
+
+            auto datas = utility::scan_strings(module, marker.data(), true);
+            if (datas.empty()) {
+                datas = utility::scan_strings(module, marker.data(), false);
+            }
+
+            for (const auto data : datas) {
+                auto disp_refs = utility::scan_displacement_references(module, data);
+                refs.insert(refs.end(), disp_refs.begin(), disp_refs.end());
+            }
+
+            std::sort(refs.begin(), refs.end());
+            refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
+            return refs;
+        };
+
+        std::vector<uintptr_t> refs{};
+
+        auto slate_render_to_target_refs = gather_displacement_refs(L"SlateRenderToTarget");
+        refs.insert(refs.end(), slate_render_to_target_refs.begin(), slate_render_to_target_refs.end());
+
+        auto slate3d_refs = gather_displacement_refs(L"Slate3D");
+        refs.insert(refs.end(), slate3d_refs.begin(), slate3d_refs.end());
+
+        std::sort(refs.begin(), refs.end());
+        refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
+
+        if (refs.empty()) {
+            SPDLOG_ERROR("Failed to find any string references for Slate3DRenderer::DrawWindowToTarget_RenderThread");
             return std::nullopt;
         }
 
-        auto func = utility::find_function_start(*ref);
+        SPDLOG_INFO("Found {} candidate string references for Slate3D renderer", refs.size());
 
-        if (!func) {
-            SPDLOG_ERROR("Failed to resolve function start for Slate3DRenderer::DrawWindowToTarget_RenderThread");
+        int64_t best_score = std::numeric_limits<int64_t>::lowest();
+        std::optional<uintptr_t> best{};
+
+        const auto evaluate_ref = [&](uintptr_t ref) {
+            std::vector<uintptr_t> starts{};
+
+            const auto push_unique = [&](const std::optional<uintptr_t>& value) {
+                if (!value.has_value() || *value == 0) {
+                    return;
+                }
+
+                starts.push_back(*value);
+            };
+
+            push_unique(utility::find_function_start(ref));
+            push_unique(utility::find_function_start_unwind(ref));
+            push_unique(utility::find_function_start_with_call(ref));
+
+            const auto initial_count = starts.size();
+
+            // Walk one or more chained unwind ranges backwards to recover the true top-level start.
+            // SHf has been observed returning a mid-function start here.
+            for (size_t i = 0; i < initial_count; ++i) {
+                auto current = starts[i];
+
+                for (size_t step = 0; step < 8; ++step) {
+                    if (current <= 1) {
+                        break;
+                    }
+
+                    const auto previous = utility::find_function_start_unwind(current - 1);
+
+                    if (!previous || *previous >= current) {
+                        break;
+                    }
+
+                    // Avoid wandering into unrelated far-away functions.
+                    if ((current - *previous) > 0x1000) {
+                        break;
+                    }
+
+                    starts.push_back(*previous);
+                    current = *previous;
+                }
+            }
+
+            std::sort(starts.begin(), starts.end());
+            starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+
+            for (const auto start : starts) {
+                if (start > ref || (ref - start) > 0x4000) {
+                    continue;
+                }
+
+                const auto distance_to_ret = get_distance_to_ret(start);
+
+                // Wrappers/thunks are very short and unstable hook targets for this path.
+                if (distance_to_ret < 90) {
+                    continue;
+                }
+
+                const bool has_target_marker = utility::find_string_reference_in_path(start, L"SlateRenderToTarget", false).has_value();
+                const bool has_slate3d_marker = utility::find_string_reference_in_path(start, L"Slate3D", false).has_value();
+
+                int64_t score = static_cast<int64_t>(distance_to_ret);
+
+                if (has_target_marker) {
+                    score += 10000;
+                }
+
+                if (has_slate3d_marker) {
+                    score += 2500;
+                }
+
+                score -= static_cast<int64_t>((ref - start) / 8);
+
+                if (score > best_score) {
+                    best_score = score;
+                    best = start;
+                }
+            }
+        };
+
+        for (const auto ref : refs) {
+            evaluate_ref(ref);
+        }
+
+        if (!best) {
+            SPDLOG_ERROR("Failed to resolve stable function start for Slate3DRenderer::DrawWindowToTarget_RenderThread");
             return std::nullopt;
         }
 
-        SPDLOG_INFO("Found Slate3DRenderer::DrawWindowToTarget_RenderThread at {:x}", *func);
-        return *func;
+        SPDLOG_INFO("Found Slate3DRenderer::DrawWindowToTarget_RenderThread at {:x}", *best);
+        return *best;
     }();
 
     return result;
