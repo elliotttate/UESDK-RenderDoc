@@ -116,11 +116,27 @@ int score_runtime_probe(const sdk::FRenderTarget* rt, uintptr_t fn) {
         return -30;
     }
 
+    if ((((uintptr_t)texture_ref) & (sizeof(void*) - 1)) != 0) {
+        return -220;
+    }
+
     if (IsBadReadPtr(texture_ref, sizeof(void*))) {
         return -220;
     }
 
     int score = 20;
+    const auto texture_ref_ptr = (uintptr_t)texture_ref;
+    const auto rt_ptr = (uintptr_t)rt;
+
+    // FRenderTarget::GetRenderTargetTexture should normally return an address to
+    // a pointer field on the target object. If it's far away from `this`, treat
+    // it as suspicious to avoid selecting unrelated getters with similar shape.
+    if (texture_ref_ptr >= rt_ptr && texture_ref_ptr < rt_ptr + 0x4000) {
+        score += 80;
+    } else {
+        score -= 60;
+    }
+
     auto* texture = *texture_ref;
 
     if (texture == nullptr) {
@@ -227,7 +243,15 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
 
     SPDLOG_INFO("Attempting to find FRenderTarget::GetRenderTargetTexture vtable index");
 
+    static uint64_t s_last_scan_tick{};
+    const auto now = GetTickCount64();
+    if (s_last_scan_tick != 0 && (now - s_last_scan_tick) < 1000) {
+        return false;
+    }
+    s_last_scan_tick = now;
+
     int best_score = (std::numeric_limits<int>::min)();
+    int best_probe = (std::numeric_limits<int>::min)();
     uint32_t best_index = 0;
     uintptr_t best_fn = 0;
     std::optional<int32_t> best_disp{};
@@ -260,7 +284,8 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
             disp.has_value() ? std::to_string(*disp) : std::string{"n/a"}
         );
 
-        if (total_score > best_score) {
+        if (probe_score > best_probe || (probe_score == best_probe && total_score > best_score)) {
+            best_probe = probe_score;
             best_score = total_score;
             best_index = i;
             best_fn = resolved_fn;
@@ -268,7 +293,7 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
         }
 
         // Strong confidence threshold.
-        if (probe_score >= 180 || total_score >= 260) {
+        if (probe_score >= 160 || (probe_score >= 120 && total_score >= 220)) {
             SPDLOG_INFO("Found FRenderTarget::GetRenderTargetTexture vtable index: {} (shape {} probe {} total {})", i, shape_score, probe_score, total_score);
             s_get_render_target_texture_index = i;
             return true;
@@ -277,11 +302,12 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
 
     }
 
-    // Keep a softer fallback before forcing index 1.
-    if (best_index != 0 && best_score >= 80) {
+    // Keep a softer fallback when runtime validation is decent.
+    if (best_index != 0 && best_probe >= 80) {
         SPDLOG_WARN(
-            "Using best-effort FRenderTarget::GetRenderTargetTexture vtable index {} (score {}, fn {:x}, disp {}).",
+            "Using best-effort FRenderTarget::GetRenderTargetTexture vtable index {} (probe {}, total {}, fn {:x}, disp {}).",
             best_index,
+            best_probe,
             best_score,
             best_fn,
             best_disp.has_value() ? std::to_string(*best_disp) : std::string{"n/a"}
@@ -290,11 +316,18 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
         return true;
     }
 
-    SPDLOG_WARN(
-        "Failed to find FRenderTarget::GetRenderTargetTexture vtable index (best score {}), defaulting to 1",
-        best_score
-    );
-    s_get_render_target_texture_index = 1;
+    if (best_index != 0) {
+        SPDLOG_WARN(
+            "Failed to confidently resolve FRenderTarget::GetRenderTargetTexture vtable index (best index {} probe {} total {} fn {:x} disp {}).",
+            best_index,
+            best_probe,
+            best_score,
+            best_fn,
+            best_disp.has_value() ? std::to_string(*best_disp) : std::string{"n/a"}
+        );
+    } else {
+        SPDLOG_WARN("Failed to find FRenderTarget::GetRenderTargetTexture vtable index (no viable candidates)");
+    }
 
     return false;
 }
