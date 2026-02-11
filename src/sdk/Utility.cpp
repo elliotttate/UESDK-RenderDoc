@@ -1,4 +1,5 @@
 #include <regex>
+#include <mutex>
 
 #include <utility/Scan.hpp>
 #include <utility/Module.hpp>
@@ -11,6 +12,23 @@
 #include "Utility.hpp"
 
 namespace sdk {
+namespace {
+void log_version_numbers_once(uint32_t ms, uint32_t ls) {
+    static std::mutex s_log_mutex{};
+    static bool s_has_last{};
+    static uint32_t s_last_ms{};
+    static uint32_t s_last_ls{};
+
+    std::scoped_lock lock{s_log_mutex};
+    if (!s_has_last || s_last_ms != ms || s_last_ls != ls) {
+        SPDLOG_INFO("MS: {:x}, LS: {:x}", ms, ls);
+        s_has_last = true;
+        s_last_ms = ms;
+        s_last_ls = ls;
+    }
+}
+}
+
 bool is_vfunc_pattern(uintptr_t addr, std::string_view pattern) {
     if (utility::scan(addr, 100, pattern.data()).value_or(0) == addr) {
         return true;
@@ -77,7 +95,7 @@ VS_FIXEDFILEINFO get_file_version_info() {
         VS_FIXEDFILEINFO* fixed_file_info{};
 
         if (VerQueryValueA(file_version_data.data(), "\\", (LPVOID*)&fixed_file_info, &size) && fixed_file_info != nullptr) {
-            SPDLOG_INFO("MS: {:x}, LS: {:x}", fixed_file_info->dwFileVersionMS, fixed_file_info->dwFileVersionLS);
+            log_version_numbers_once(fixed_file_info->dwFileVersionMS, fixed_file_info->dwFileVersionLS);
             return *fixed_file_info;
         } else {
             SPDLOG_ERROR("Failed to get file version info");
@@ -112,7 +130,7 @@ bool check_file_version(uint32_t ms, uint32_t ls) {
         VS_FIXEDFILEINFO* fixed_file_info{};
 
         if (VerQueryValueA(file_version_data.data(), "\\", (LPVOID*)&fixed_file_info, &size) && fixed_file_info != nullptr) {
-            SPDLOG_INFO("MS: {:x}, LS: {:x}", fixed_file_info->dwFileVersionMS, fixed_file_info->dwFileVersionLS);
+            log_version_numbers_once(fixed_file_info->dwFileVersionMS, fixed_file_info->dwFileVersionLS);
 
             if (fixed_file_info->dwFileVersionMS == ms && fixed_file_info->dwFileVersionLS == ls) {
                 SPDLOG_INFO("Found matching executable");

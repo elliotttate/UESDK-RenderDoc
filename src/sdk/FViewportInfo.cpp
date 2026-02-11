@@ -239,13 +239,26 @@ bool is_viable_rhi_texture(uintptr_t ptr) {
     // like FRHI objects but are not safe to treat as the viewport render target.
     // Only accept candidates that successfully expose a native D3D resource.
 
+    struct ViabilityCacheEntry {
+        bool valid{};
+        uint64_t timestamp_ms{};
+    };
+
     static std::mutex s_cache_mutex{};
-    static std::unordered_map<uintptr_t, bool> s_cache{};
+    static std::unordered_map<uintptr_t, ViabilityCacheEntry> s_cache{};
+    static constexpr uint64_t cache_ttl_ms = 500;
+    const auto now_ms = GetTickCount64();
 
     {
         std::scoped_lock lock{s_cache_mutex};
         if (const auto it = s_cache.find(ptr); it != s_cache.end()) {
-            return it->second;
+            // SHf can return nullptr native resources during startup while the
+            // object itself is still the right target; avoid permanently
+            // poisoning cache entries.
+            if (now_ms >= it->second.timestamp_ms &&
+                (now_ms - it->second.timestamp_ms) <= cache_ttl_ms) {
+                return it->second.valid;
+            }
         }
     }
 
@@ -253,7 +266,7 @@ bool is_viable_rhi_texture(uintptr_t ptr) {
 
     {
         std::scoped_lock lock{s_cache_mutex};
-        s_cache[ptr] = valid;
+        s_cache[ptr] = ViabilityCacheEntry{valid, now_ms};
     }
 
     return valid;
@@ -297,9 +310,19 @@ FRHITexture2D* try_resolve_texture_pointer(uintptr_t value) {
             return (FRHITexture2D*)probe;
         }
 
+        if (is_shf_executable() && is_probable_rhi_object(probe)) {
+            return (FRHITexture2D*)probe;
+        }
+
         if (probe <= (std::numeric_limits<uintptr_t>::max)() - 0x60) {
             uintptr_t referenced_texture = 0;
             if (try_read_u64(probe + 0x60, referenced_texture) && is_viable_rhi_texture(referenced_texture)) {
+                return (FRHITexture2D*)referenced_texture;
+            }
+
+            if (try_read_u64(probe + 0x60, referenced_texture) &&
+                is_shf_executable() &&
+                is_probable_rhi_object(referenced_texture)) {
                 return (FRHITexture2D*)referenced_texture;
             }
         }
@@ -416,7 +439,11 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
             (g_direct_texture_offset != 0 && !g_direct_texture_offset_from_scan &&
                 is_shf_preferred_direct_texture_offset(g_direct_texture_offset));
 
-        if (allow_shf_direct_seed && direct_texture != nullptr && is_viable_rhi_texture((uintptr_t)direct_texture)) {
+        const bool direct_texture_viable = direct_texture != nullptr && (
+            is_viable_rhi_texture((uintptr_t)direct_texture) ||
+            (is_shf_executable() && is_probable_rhi_object((uintptr_t)direct_texture)));
+
+        if (allow_shf_direct_seed && direct_texture_viable) {
             known_tex = direct_texture;
             static std::once_flag s_seed_log_once{};
             std::call_once(s_seed_log_once, []() {
@@ -741,16 +768,40 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
 
     uintptr_t raw_ptr = 0;
     if (!try_read_u64((uintptr_t)this + g_direct_texture_offset, raw_ptr)) {
-        g_direct_texture_offset = 0;
-        g_direct_texture_offset_from_scan = false;
+        if (!is_shf_executable()) {
+            g_direct_texture_offset = 0;
+            g_direct_texture_offset_from_scan = false;
+        }
         return nullptr;
     }
 
     auto* texture = resolve_direct_texture_candidate(raw_ptr);
 
-    if (texture == nullptr || !is_viable_rhi_texture((uintptr_t)texture)) {
-        g_direct_texture_offset = 0;
-        g_direct_texture_offset_from_scan = false;
+    if (texture == nullptr) {
+        if (!is_shf_executable()) {
+            g_direct_texture_offset = 0;
+            g_direct_texture_offset_from_scan = false;
+        }
+        return nullptr;
+    }
+
+    if (!is_viable_rhi_texture((uintptr_t)texture)) {
+        if (is_shf_executable() && is_probable_rhi_object((uintptr_t)texture)) {
+            static uint64_t s_last_provisional_log_ms{};
+            const auto now_ms = GetTickCount64();
+            if (s_last_provisional_log_ms == 0 || (now_ms - s_last_provisional_log_ms) >= 1000) {
+                SPDLOG_INFO(
+                    "Using provisional direct viewport texture at offset 0x{:x}; waiting for native resource.",
+                    g_direct_texture_offset);
+                s_last_provisional_log_ms = now_ms;
+            }
+            return texture;
+        }
+
+        if (!is_shf_executable()) {
+            g_direct_texture_offset = 0;
+            g_direct_texture_offset_from_scan = false;
+        }
         return nullptr;
     }
 

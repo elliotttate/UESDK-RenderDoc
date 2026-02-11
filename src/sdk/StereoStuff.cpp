@@ -46,6 +46,10 @@ std::unordered_map<uintptr_t, NativeResourceSelection> g_native_resource_cache{}
 std::atomic<bool> g_logged_rhi_module_mismatch{false};
 std::atomic<uint32_t> g_shf_native_resource_index{0};
 std::atomic<bool> g_shf_native_probe_failed_logged{false};
+std::atomic<bool> g_shf_logged_indirect_native_resource{false};
+constexpr std::array<size_t, 23> kShfNativeResourceProbeOrder{
+    9, 8, 10, 7, 11, 6, 12, 5, 13, 4, 14, 15, 3, 16, 2, 17, 18, 19, 20, 21, 22, 23, 24
+};
 
 bool is_shf_executable() {
     static const bool cached = []() {
@@ -284,6 +288,118 @@ std::optional<uintptr_t> find_d3d_resource_offset(void* returned_object) {
     return std::nullopt;
 }
 
+void* safe_call_resource_accessor(void* object, size_t vtable_index) {
+    if (object == nullptr || IsBadReadPtr(object, sizeof(void*))) {
+        return nullptr;
+    }
+
+    void* vtable_raw = nullptr;
+    if (!try_read_ptr(object, &vtable_raw) || vtable_raw == nullptr) {
+        return nullptr;
+    }
+
+    auto** vtable = reinterpret_cast<void**>(vtable_raw);
+    if (IsBadReadPtr(vtable, (vtable_index + 1) * sizeof(void*))) {
+        return nullptr;
+    }
+
+    const auto fn = reinterpret_cast<void* (__fastcall *)(void*)>(vtable[vtable_index]);
+    if (fn == nullptr || IsBadReadPtr(fn, 1)) {
+        return nullptr;
+    }
+
+    __try {
+        return fn(object);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+void* resolve_d3d_resource_candidate(void* candidate) {
+    if (candidate == nullptr) {
+        return nullptr;
+    }
+
+    if (is_d3d_resource_ptr(candidate)) {
+        return candidate;
+    }
+
+    std::array<void*, 3> objects{};
+    size_t object_count = 0;
+
+    const auto add_object = [&](void* object) {
+        if (object == nullptr) {
+            return;
+        }
+
+        for (size_t i = 0; i < object_count; ++i) {
+            if (objects[i] == object) {
+                return;
+            }
+        }
+
+        if (object_count < objects.size()) {
+            objects[object_count++] = object;
+        }
+    };
+
+    const auto candidate_addr = reinterpret_cast<uintptr_t>(candidate);
+    add_object(candidate);
+    add_object(reinterpret_cast<void*>(candidate_addr & ~uintptr_t(1)));
+    add_object(reinterpret_cast<void*>(candidate_addr & ~uintptr_t(3)));
+
+    for (size_t i = 0; i < object_count; ++i) {
+        auto* object = objects[i];
+        if (object == nullptr || IsBadReadPtr(object, sizeof(void*))) {
+            continue;
+        }
+
+        if (auto* resolved = safe_call_resource_accessor(object, 4); resolved != nullptr && is_d3d_resource_ptr(resolved)) {
+            if (is_shf_executable() && !g_shf_logged_indirect_native_resource.exchange(true)) {
+                SPDLOG_INFO("SHf: resolved native resource indirectly via object vfunc +0x20");
+            }
+            return resolved;
+        }
+
+        if (auto* resolved = safe_call_resource_accessor(object, 1); resolved != nullptr) {
+            if (is_d3d_resource_ptr(resolved)) {
+                if (is_shf_executable() && !g_shf_logged_indirect_native_resource.exchange(true)) {
+                    SPDLOG_INFO("SHf: resolved native resource indirectly via object vfunc +0x08");
+                }
+                return resolved;
+            }
+
+            const auto wrapper_offset = find_d3d_resource_offset(resolved);
+            if (wrapper_offset) {
+                void* wrapped = nullptr;
+                if (try_read_ptr(reinterpret_cast<uint8_t*>(resolved) + *wrapper_offset, &wrapped)
+                    && wrapped != nullptr
+                    && is_d3d_resource_ptr(wrapped)) {
+                    if (is_shf_executable() && !g_shf_logged_indirect_native_resource.exchange(true)) {
+                        SPDLOG_INFO("SHf: resolved native resource indirectly via wrapper offset {}", *wrapper_offset);
+                    }
+                    return wrapped;
+                }
+            }
+        }
+
+        const auto wrapper_offset = find_d3d_resource_offset(object);
+        if (wrapper_offset) {
+            void* wrapped = nullptr;
+            if (try_read_ptr(reinterpret_cast<uint8_t*>(object) + *wrapper_offset, &wrapped)
+                && wrapped != nullptr
+                && is_d3d_resource_ptr(wrapped)) {
+                if (is_shf_executable() && !g_shf_logged_indirect_native_resource.exchange(true)) {
+                    SPDLOG_INFO("SHf: resolved native resource via direct wrapper offset {}", *wrapper_offset);
+                }
+                return wrapped;
+            }
+        }
+    }
+
+    return nullptr;
+}
+
 void* find_d3d_resource_ptr_in_buffer(void* buffer, size_t size) {
     if (buffer == nullptr || size < sizeof(void*)) {
         return nullptr;
@@ -295,8 +411,12 @@ void* find_d3d_resource_ptr_in_buffer(void* buffer, size_t size) {
             continue;
         }
 
-        if (candidate != nullptr && is_d3d_resource_ptr(candidate)) {
-            return candidate;
+        if (candidate == nullptr) {
+            continue;
+        }
+
+        if (auto* resolved = resolve_d3d_resource_candidate(candidate); resolved != nullptr) {
+            return resolved;
         }
     }
 
@@ -428,12 +548,12 @@ void* FRHITexture::get_native_resource() const {
                     return;
                 }
 
-                if (out_value != nullptr && is_d3d_resource_ptr(out_value)) {
+                if (out_value != nullptr && resolve_d3d_resource_candidate(out_value) != nullptr) {
                     update_best_candidate(index, CandidateKind::OutParam, std::nullopt, is_known);
                     return;
                 }
 
-                if (candidate != nullptr && is_d3d_resource_ptr(candidate)) {
+                if (candidate != nullptr && resolve_d3d_resource_candidate(candidate) != nullptr) {
                     update_best_candidate(index, CandidateKind::Direct, std::nullopt, is_known);
                     return;
                 }
@@ -487,7 +607,7 @@ void* FRHITexture::get_native_resource() const {
             const auto finalize_selection = [&]() -> NativeResourceSelection {
                 if (best_candidate.index == 0) {
                     if (is_shf && !g_shf_native_probe_failed_logged.exchange(true)) {
-                        SPDLOG_WARN("SHf: failed to resolve FRHITexture::GetNativeResource index; caching null for this vtable.");
+                        SPDLOG_WARN("SHf: failed to resolve FRHITexture::GetNativeResource index.");
                     }
                     return selection;
                 }
@@ -523,40 +643,40 @@ void* FRHITexture::get_native_resource() const {
             }
 
             if (is_shf) {
+                constexpr size_t kShfScanBegin = 2;
+                constexpr size_t kShfScanEnd = 64;
                 const auto fixed_index = g_shf_native_resource_index.load();
-                if (fixed_index >= 2 && fixed_index < 15) {
+                if (fixed_index >= kShfScanBegin && fixed_index < kShfScanEnd) {
                     if (probe_index(fixed_index, true) && best_candidate.kind != CandidateKind::None) {
                         return finalize_selection();
                     }
                 }
 
-                // SHf tends to resolve around this area and probing early slots can
-                // trigger expensive exceptions from unrelated virtual methods.
-                constexpr std::array<size_t, 6> shf_candidate_indices{8, 9, 7, 10, 6, 11};
-                for (const auto idx : shf_candidate_indices) {
+                for (const auto idx : kShfNativeResourceProbeOrder) {
                     probe_index(idx, true);
-                    if (best_candidate.kind != CandidateKind::None && best_candidate.index == idx) {
-                        return finalize_selection();
-                    }
+                }
+
+                if (best_candidate.kind != CandidateKind::None) {
+                    return finalize_selection();
                 }
             }
 
             std::unordered_set<uintptr_t> seen_functions{};
             uint32_t exception_count = 0;
 
-            const size_t scan_begin = is_shf ? 6 : 2;
-            const size_t scan_end = is_shf ? 12 : 15;
+            const size_t scan_begin = 2;
+            const size_t scan_end = is_shf ? 64 : 15;
 
             for (auto i = scan_begin; i < scan_end; ++i) {
                 const auto func = vtable[i];
                 const auto func_addr = reinterpret_cast<uintptr_t>(func);
 
                 if (func == nullptr || seen_functions.contains(func_addr)) {
-                    break;
+                    continue;
                 }
 
                 if (func == nullptr || IsBadReadPtr(func, 1)) {
-                    break;
+                    continue;
                 }
 
                 seen_functions.insert(func_addr);
@@ -569,19 +689,28 @@ void* FRHITexture::get_native_resource() const {
 
             if (!is_shf) {
                 SPDLOG_ERROR("Failed to find vtable index for FRHITexture::GetNativeResource");
-            } else if (exception_count > 0 && !g_shf_native_probe_failed_logged.exchange(true)) {
-                SPDLOG_WARN("SHf: GetNativeResource probing saw {} exceptions and no valid D3D candidate.", exception_count);
+            } else if (!g_shf_native_probe_failed_logged.exchange(true)) {
+                if (exception_count > 0) {
+                    SPDLOG_WARN("SHf: GetNativeResource probing saw {} exceptions and no valid D3D candidate.", exception_count);
+                } else {
+                    SPDLOG_WARN("SHf: GetNativeResource probing found no valid D3D candidate.");
+                }
             }
 
             return selection;
         };
 
         selection = select_vtable_index(this);
-        std::scoped_lock lock(g_native_resource_mutex);
-        g_native_resource_cache[vtable_key] = selection;
+        if (selection.index != 0) {
+            std::scoped_lock lock(g_native_resource_mutex);
+            g_native_resource_cache[vtable_key] = selection;
+        }
     }
 
     if (selection.index == 0) {
+        if (is_shf_executable()) {
+            g_shf_native_resource_index.store(0);
+        }
         return nullptr;
     }
 
@@ -589,8 +718,12 @@ void* FRHITexture::get_native_resource() const {
 
     if (func == nullptr || IsBadReadPtr(func, 1)) {
         SPDLOG_ERROR("GetNativeResource vtable index {} is invalid", selection.index);
+        std::scoped_lock lock(g_native_resource_mutex);
+        g_native_resource_cache.erase(vtable_key);
         return nullptr;
     }
+
+    const bool is_shf = is_shf_executable();
 
     uint8_t filler_data[0x100]{};
     void* result = nullptr;
@@ -601,50 +734,182 @@ void* FRHITexture::get_native_resource() const {
         SPDLOG_ERROR("Encountered exception when calling GetNativeResource at index {}", selection.index);
 
         std::scoped_lock lock(g_native_resource_mutex);
-        if (is_shf_executable()) {
-            // Avoid expensive re-probing loops on SHf when a virtual entry is unstable.
-            g_native_resource_cache[vtable_key] = NativeResourceSelection{};
-            if (g_shf_native_resource_index.load() == selection.index) {
-                g_shf_native_resource_index.store(0);
-            }
-        } else {
-            g_native_resource_cache.erase(vtable_key);
+        g_native_resource_cache.erase(vtable_key);
+        if (is_shf && g_shf_native_resource_index.load() == selection.index) {
+            g_shf_native_resource_index.store(0);
         }
 
         return nullptr;
     }
+    const auto resolve_from_outputs = [&](const NativeResourceSelection& active_selection, void* call_result, void* call_out_value, void* call_out_direct) -> void* {
+        if (call_out_direct != nullptr) {
+            if (auto* resolved = resolve_d3d_resource_candidate(call_out_direct); resolved != nullptr) {
+                return resolved;
+            }
+        }
+
+        if (active_selection.kind == CandidateKind::OutParam
+            && call_out_value != nullptr
+            && resolve_d3d_resource_candidate(call_out_value) != nullptr) {
+            return resolve_d3d_resource_candidate(call_out_value);
+        }
+
+        if (call_result == nullptr && call_out_value != nullptr) {
+            if (auto* resolved = resolve_d3d_resource_candidate(call_out_value); resolved != nullptr) {
+                return resolved;
+            }
+        }
+
+        if (call_result == nullptr) {
+            return nullptr;
+        }
+
+        void* resolved = resolve_d3d_resource_candidate(call_result);
+        if (resolved != nullptr) {
+            return resolved;
+        }
+
+        resolved = call_result;
+
+        if (active_selection.kind == CandidateKind::Wrapper) {
+            auto wrapper_offset = active_selection.wrapper_offset;
+            if (!wrapper_offset) {
+                wrapper_offset = find_d3d_resource_offset(resolved);
+            }
+
+            if (wrapper_offset) {
+                void* wrapped = nullptr;
+                if (try_read_ptr(reinterpret_cast<uint8_t*>(resolved) + *wrapper_offset, &wrapped)
+                    && wrapped != nullptr
+                    && is_d3d_resource_ptr(wrapped)) {
+                    resolved = wrapped;
+                } else {
+                    resolved = nullptr;
+                }
+            } else {
+                resolved = nullptr;
+            }
+        }
+
+        if (resolved == nullptr || resolve_d3d_resource_candidate(resolved) == nullptr) {
+            return nullptr;
+        }
+
+        return resolve_d3d_resource_candidate(resolved);
+    };
+
+    const auto classify_from_outputs = [&](size_t index, void* call_result, void* call_out_value, void* call_out_direct) -> std::optional<NativeResourceSelection> {
+        NativeResourceSelection candidate{};
+        candidate.index = index;
+
+        if (call_out_direct != nullptr && resolve_d3d_resource_candidate(call_out_direct) != nullptr) {
+            candidate.kind = CandidateKind::OutParam;
+            return candidate;
+        }
+
+        if (call_out_value != nullptr && resolve_d3d_resource_candidate(call_out_value) != nullptr) {
+            candidate.kind = CandidateKind::OutParam;
+            return candidate;
+        }
+
+        if (call_result != nullptr && resolve_d3d_resource_candidate(call_result) != nullptr) {
+            candidate.kind = CandidateKind::Direct;
+            return candidate;
+        }
+
+        auto wrapper_offset = find_d3d_resource_offset(call_out_value);
+        if (!wrapper_offset) {
+            wrapper_offset = find_d3d_resource_offset(call_result);
+        }
+
+        if (!wrapper_offset) {
+            return std::nullopt;
+        }
+
+        candidate.kind = CandidateKind::Wrapper;
+        candidate.wrapper_offset = wrapper_offset;
+        return candidate;
+    };
+
     void* out_value = read_out_param_value(&filler_data, sizeof(filler_data));
     void* out_direct = find_d3d_resource_ptr_in_buffer(&filler_data, sizeof(filler_data));
     result = normalize_native_resource_result(result, &filler_data, sizeof(filler_data));
 
-    if (out_direct != nullptr) {
-        return out_direct;
+    void* resolved_result = resolve_from_outputs(selection, result, out_value, out_direct);
+    if (resolved_result != nullptr) {
+        return resolved_result;
     }
 
-    if (result == nullptr) {
-        return nullptr;
-    }
+    if (is_shf) {
+        const auto try_fallback_index = [&](size_t idx) -> void* {
+            if (idx == selection.index) {
+                return nullptr;
+            }
 
-    if (selection.kind == CandidateKind::OutParam && out_value != nullptr && is_d3d_resource_ptr(out_value)) {
-        return out_value;
-    }
+            const auto fallback_func = vtable[idx];
+            if (fallback_func == nullptr || IsBadReadPtr(fallback_func, 1)) {
+                return nullptr;
+            }
 
-    if (selection.kind == CandidateKind::Wrapper && selection.wrapper_offset) {
-        void* wrapped = nullptr;
-        if (try_read_ptr(reinterpret_cast<uint8_t*>(result) + *selection.wrapper_offset, &wrapped)
-            && wrapped != nullptr
-            && is_d3d_resource_ptr(wrapped)) {
-            result = wrapped;
-        } else {
-            result = nullptr;
+            uint8_t fallback_data[0x100]{};
+            bool fallback_had_exception = false;
+            void* fallback_result = safe_get_native_resource(fallback_func, this, &fallback_data, &fallback_had_exception);
+            if (fallback_had_exception) {
+                return nullptr;
+            }
+
+            void* fallback_out_value = read_out_param_value(&fallback_data, sizeof(fallback_data));
+            void* fallback_out_direct = find_d3d_resource_ptr_in_buffer(&fallback_data, sizeof(fallback_data));
+            fallback_result = normalize_native_resource_result(fallback_result, &fallback_data, sizeof(fallback_data));
+
+            const auto fallback_selection = classify_from_outputs(idx, fallback_result, fallback_out_value, fallback_out_direct);
+            if (!fallback_selection) {
+                return nullptr;
+            }
+
+            void* fallback_resolved = resolve_from_outputs(*fallback_selection, fallback_result, fallback_out_value, fallback_out_direct);
+            if (fallback_resolved == nullptr) {
+                return nullptr;
+            }
+
+            {
+                std::scoped_lock lock(g_native_resource_mutex);
+                g_native_resource_cache[vtable_key] = *fallback_selection;
+            }
+
+            g_shf_native_resource_index.store(static_cast<uint32_t>(idx));
+            g_shf_native_probe_failed_logged.store(false);
+
+            if (fallback_selection->kind == CandidateKind::Wrapper && fallback_selection->wrapper_offset) {
+                SPDLOG_INFO("SHf: switched GetNativeResource vtable index to {} (wrapper offset {})", idx, *fallback_selection->wrapper_offset);
+            } else {
+                SPDLOG_INFO("SHf: switched GetNativeResource vtable index to {}", idx);
+            }
+
+            return fallback_resolved;
+        };
+
+        for (const auto idx : kShfNativeResourceProbeOrder) {
+            if (void* resolved = try_fallback_index(idx); resolved != nullptr) {
+                return resolved;
+            }
+        }
+
+        // Keep a broad fallback sweep for SHf in case engine updates shifted the
+        // FRHITexture::GetNativeResource slot outside the historical range.
+        for (size_t idx = 2; idx < 64; ++idx) {
+            if (std::find(kShfNativeResourceProbeOrder.begin(), kShfNativeResourceProbeOrder.end(), idx)
+                != kShfNativeResourceProbeOrder.end()) {
+                continue;
+            }
+
+            if (void* resolved = try_fallback_index(idx); resolved != nullptr) {
+                return resolved;
+            }
         }
     }
 
-    if (result == nullptr) {
-        return nullptr;
-    }
-
-    if (!is_d3d_resource_ptr(result)) {
+    if (result != nullptr && !is_d3d_resource_ptr(result)) {
         static std::atomic<bool> warned_invalid_resource = false;
         if (!warned_invalid_resource.exchange(true)) {
             void* result_vtable = nullptr;
@@ -662,10 +927,9 @@ void* FRHITexture::get_native_resource() const {
                 SPDLOG_ERROR("GetNativeResource returned non-D3D resource pointer");
             }
         }
-        return nullptr;
     }
 
-    return result;
+    return nullptr;
 }
 
 void FRHITexture2D::set_vtable(void* vtable) {
