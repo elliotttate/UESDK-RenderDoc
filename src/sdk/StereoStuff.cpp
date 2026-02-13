@@ -57,8 +57,11 @@ std::atomic<uint32_t> g_shf_texture_reference_offset{0};
 std::mutex g_shf_native_fallback_cache_mutex{};
 std::unordered_map<uintptr_t, void*> g_shf_native_fallback_cache{};
 thread_local uint32_t g_native_resource_recursion_depth{};
-constexpr std::array<size_t, 23> kShfNativeResourceProbeOrder{
-    9, 8, 10, 7, 11, 6, 12, 5, 13, 4, 14, 15, 3, 16, 2, 17, 18, 19, 20, 21, 22, 23, 24
+// SHf crashes or stalls when probing arbitrary FRHITexture vtable slots.
+// Keep probing conservative and prefer the slot observed in SHf traces.
+constexpr size_t kShfPreferredNativeResourceIndex = 14;
+constexpr std::array<size_t, 1> kShfNativeResourceProbeOrder{
+    kShfPreferredNativeResourceIndex
 };
 
 bool is_shf_executable() {
@@ -938,22 +941,36 @@ void* FRHITexture::get_native_resource() const {
             }
 
             if (is_shf) {
-                constexpr size_t kShfScanBegin = 2;
-                constexpr size_t kShfScanEnd = 64;
                 const auto fixed_index = g_shf_native_resource_index.load();
-                if (fixed_index >= kShfScanBegin && fixed_index < kShfScanEnd) {
+                if (fixed_index >= 2 && fixed_index < 64) {
                     if (probe_index(fixed_index, true) && best_candidate.kind != CandidateKind::None) {
                         return finalize_selection();
                     }
                 }
 
+                if (fixed_index != kShfPreferredNativeResourceIndex) {
+                    if (probe_index(kShfPreferredNativeResourceIndex, true) && best_candidate.kind != CandidateKind::None) {
+                        return finalize_selection();
+                    }
+                }
+
                 for (const auto idx : kShfNativeResourceProbeOrder) {
+                    if (idx == fixed_index || idx == kShfPreferredNativeResourceIndex) {
+                        continue;
+                    }
+
                     probe_index(idx, true);
                 }
 
                 if (best_candidate.kind != CandidateKind::None) {
                     return finalize_selection();
                 }
+
+                if (!g_shf_native_probe_failed_logged.exchange(true)) {
+                    SPDLOG_WARN("SHf: conservative GetNativeResource probing found no valid candidate; using fallback path.");
+                }
+
+                return selection;
             }
 
             std::unordered_set<uintptr_t> seen_functions{};
@@ -1188,19 +1205,6 @@ void* FRHITexture::get_native_resource() const {
         };
 
         for (const auto idx : kShfNativeResourceProbeOrder) {
-            if (void* resolved = try_fallback_index(idx); resolved != nullptr) {
-                return resolved;
-            }
-        }
-
-        // Keep a broad fallback sweep for SHf in case engine updates shifted the
-        // FRHITexture::GetNativeResource slot outside the historical range.
-        for (size_t idx = 2; idx < 64; ++idx) {
-            if (std::find(kShfNativeResourceProbeOrder.begin(), kShfNativeResourceProbeOrder.end(), idx)
-                != kShfNativeResourceProbeOrder.end()) {
-                continue;
-            }
-
             if (void* resolved = try_fallback_index(idx); resolved != nullptr) {
                 return resolved;
             }
