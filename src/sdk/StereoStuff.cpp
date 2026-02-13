@@ -409,6 +409,16 @@ void* safe_call_resource_accessor(void* object, size_t vtable_index) {
         return nullptr;
     }
 
+    if (is_shf_executable()) {
+        // SHf can expose non-texture wrappers with pure-virtual entries in these
+        // slots. Calling through them aborts the process (not catchable via SEH).
+        static std::atomic<bool> s_logged_skip{false};
+        if (!s_logged_skip.exchange(true)) {
+            SPDLOG_INFO("SHf: skipping unsafe wrapper vfunc probing for native-resource fallback.");
+        }
+        return nullptr;
+    }
+
     __try {
         return fn(object);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
