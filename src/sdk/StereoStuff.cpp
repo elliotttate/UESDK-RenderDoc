@@ -2,6 +2,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 #include <mutex>
@@ -40,6 +41,9 @@ struct NativeResourceSelection {
 
 bool try_read_ptr(const void* address, void** out);
 bool is_d3d_resource_ptr(void* candidate);
+bool has_plausible_rhi_header(void* candidate);
+bool has_plausible_texture_vtable(void* candidate);
+void* try_shf_native_resource_fallback(const FRHITexture* texture);
 
 std::mutex g_native_resource_mutex{};
 std::unordered_map<uintptr_t, NativeResourceSelection> g_native_resource_cache{};
@@ -47,6 +51,10 @@ std::atomic<bool> g_logged_rhi_module_mismatch{false};
 std::atomic<uint32_t> g_shf_native_resource_index{0};
 std::atomic<bool> g_shf_native_probe_failed_logged{false};
 std::atomic<bool> g_shf_logged_indirect_native_resource{false};
+std::atomic<uint32_t> g_shf_texture_reference_offset{0};
+std::mutex g_shf_native_fallback_cache_mutex{};
+std::unordered_map<uintptr_t, void*> g_shf_native_fallback_cache{};
+thread_local uint32_t g_native_resource_recursion_depth{};
 constexpr std::array<size_t, 23> kShfNativeResourceProbeOrder{
     9, 8, 10, 7, 11, 6, 12, 5, 13, 4, 14, 15, 3, 16, 2, 17, 18, 19, 20, 21, 22, 23, 24
 };
@@ -269,6 +277,64 @@ bool is_d3d_resource_ptr(void* candidate) {
         supports_resource_iid(candidate, __uuidof(ID3D11Resource));
 }
 
+bool has_plausible_rhi_header(void* candidate) {
+    if (candidate == nullptr || IsBadReadPtr(candidate, 0x10)) {
+        return false;
+    }
+
+    __try {
+        const auto ref_count = *(int32_t*)((uintptr_t)candidate + 0x8);
+        const auto rhi_type = *(uint8_t*)((uintptr_t)candidate + 0xC);
+
+        if (ref_count < 0 || ref_count > 0x3FFFFFFF) {
+            return false;
+        }
+
+        return rhi_type >= 0x14 && rhi_type <= 0x1B;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool has_plausible_texture_vtable(void* candidate) {
+    if (candidate == nullptr || IsBadReadPtr(candidate, sizeof(void*))) {
+        return false;
+    }
+
+    void* candidate_vtable = nullptr;
+    if (!try_read_ptr(candidate, &candidate_vtable) || candidate_vtable == nullptr || IsBadReadPtr(candidate_vtable, sizeof(void*))) {
+        return false;
+    }
+
+    void* first_func = nullptr;
+    if (!try_read_ptr(candidate_vtable, &first_func) || first_func == nullptr || IsBadReadPtr(first_func, sizeof(void*))) {
+        return false;
+    }
+
+    const auto module_within = utility::get_module_within(first_func);
+    if (!module_within) {
+        return false;
+    }
+
+    if ((uintptr_t)*module_within == reinterpret_cast<uintptr_t>(utility::get_executable())) {
+        return true;
+    }
+
+    if (const auto rhi_module = get_dynamic_rhi_module_base(); rhi_module &&
+        (uintptr_t)*module_within == *rhi_module) {
+        return true;
+    }
+
+    const auto module_path = utility::get_module_path(*module_within);
+    if (!module_path) {
+        return false;
+    }
+
+    auto module_path_lower = *module_path;
+    std::transform(module_path_lower.begin(), module_path_lower.end(), module_path_lower.begin(), ::tolower);
+    return is_d3d_module(module_path_lower);
+}
+
 std::optional<uintptr_t> find_d3d_resource_offset(void* returned_object) {
     if (returned_object == nullptr || IsBadReadPtr(returned_object, sizeof(void*))) {
         return std::nullopt;
@@ -422,6 +488,77 @@ void* find_d3d_resource_ptr_in_buffer(void* buffer, size_t size) {
 
     return nullptr;
 }
+
+void* try_shf_native_resource_fallback(const FRHITexture* texture) {
+    if (!is_shf_executable() || texture == nullptr) {
+        return nullptr;
+    }
+
+    const auto texture_ptr = reinterpret_cast<uintptr_t>(texture);
+    if (texture_ptr < 0x10000 || IsBadReadPtr((void*)texture_ptr, sizeof(void*))) {
+        return nullptr;
+    }
+
+    {
+        std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
+        const auto it = g_shf_native_fallback_cache.find(texture_ptr);
+        if (it != g_shf_native_fallback_cache.end()) {
+            if (it->second != nullptr && is_d3d_resource_ptr(it->second)) {
+                return it->second;
+            }
+
+            g_shf_native_fallback_cache.erase(it);
+        }
+    }
+
+    if (void* resolved = resolve_d3d_resource_candidate((void*)texture); resolved != nullptr) {
+        std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
+        g_shf_native_fallback_cache[texture_ptr] = resolved;
+        return resolved;
+    }
+
+    std::array<uint32_t, 7> probe_offsets{
+        0x60, 0x58, 0x68, 0x70, 0x50, 0x48, 0x40
+    };
+
+    const auto cached_offset = g_shf_texture_reference_offset.load();
+    if (cached_offset != 0) {
+        probe_offsets[0] = cached_offset;
+    }
+
+    for (const auto offset : probe_offsets) {
+        if (offset == 0 || texture_ptr > (std::numeric_limits<uintptr_t>::max)() - offset) {
+            continue;
+        }
+
+        void* candidate = nullptr;
+        if (!try_read_ptr((void*)(texture_ptr + offset), &candidate) || candidate == nullptr || candidate == texture) {
+            continue;
+        }
+
+        if (!has_plausible_rhi_header(candidate) || !has_plausible_texture_vtable(candidate)) {
+            continue;
+        }
+
+        if (void* resolved = resolve_d3d_resource_candidate(candidate); resolved != nullptr) {
+            g_shf_texture_reference_offset.store(offset);
+            std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
+            g_shf_native_fallback_cache[texture_ptr] = resolved;
+            return resolved;
+        }
+
+        if (g_native_resource_recursion_depth < 4) {
+            if (void* resolved = ((const FRHITexture*)candidate)->get_native_resource(); resolved != nullptr) {
+                g_shf_texture_reference_offset.store(offset);
+                std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
+                g_shf_native_fallback_cache[texture_ptr] = resolved;
+                return resolved;
+            }
+        }
+    }
+
+    return nullptr;
+}
 }
 
 // The first pointer returned that we run into
@@ -429,6 +566,22 @@ void* find_d3d_resource_ptr_in_buffer(void* buffer, size_t size) {
 // is GetNativeResource.
 void* FRHITexture::get_native_resource() const {
     ZoneScopedN("FRHITexture::get_native_resource");
+
+    struct RecursionScope {
+        RecursionScope() {
+            ++g_native_resource_recursion_depth;
+        }
+
+        ~RecursionScope() {
+            if (g_native_resource_recursion_depth > 0) {
+                --g_native_resource_recursion_depth;
+            }
+        }
+    } recursion_scope{};
+
+    if (g_native_resource_recursion_depth > 5) {
+        return nullptr;
+    }
 
     void* vtable_raw = nullptr;
     if (!try_read_ptr(this, &vtable_raw) || vtable_raw == nullptr) {
@@ -709,6 +862,9 @@ void* FRHITexture::get_native_resource() const {
 
     if (selection.index == 0) {
         if (is_shf_executable()) {
+            if (void* fallback = try_shf_native_resource_fallback(this); fallback != nullptr) {
+                return fallback;
+            }
             g_shf_native_resource_index.store(0);
         }
         return nullptr;
@@ -906,6 +1062,12 @@ void* FRHITexture::get_native_resource() const {
             if (void* resolved = try_fallback_index(idx); resolved != nullptr) {
                 return resolved;
             }
+        }
+    }
+
+    if (is_shf) {
+        if (void* fallback = try_shf_native_resource_fallback(this); fallback != nullptr) {
+            return fallback;
         }
     }
 
