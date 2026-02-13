@@ -117,53 +117,81 @@ int score_getter_shape(uintptr_t fn, std::optional<int32_t>& out_disp) {
     return score;
 }
 
-int score_runtime_probe(const sdk::FRenderTarget* rt, uintptr_t fn) {
+struct RuntimeProbeResult {
+    int score{(std::numeric_limits<int>::min)()};
+    sdk::FRenderTarget::RenderTargetTextureGetterMode mode{sdk::FRenderTarget::RenderTargetTextureGetterMode::DirectRef};
+};
+
+const char* getter_mode_to_string(sdk::FRenderTarget::RenderTargetTextureGetterMode mode) {
+    return mode == sdk::FRenderTarget::RenderTargetTextureGetterMode::OutParamRef ? "out-param" : "direct";
+}
+
+RuntimeProbeResult score_runtime_probe(const sdk::FRenderTarget* rt, uintptr_t fn) {
     using ProbeFn = FRHITexture2D** (*)(const sdk::FRenderTarget*, void*, void*, void*);
 
+    RuntimeProbeResult result{};
     uint8_t scratch[0x80]{};
     FRHITexture2D** texture_ref = nullptr;
 
     __try {
         texture_ref = ((ProbeFn)fn)(rt, scratch, scratch, scratch);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -300;
+        result.score = -300;
+        return result;
     }
 
     if (texture_ref == nullptr) {
-        return -30;
+        result.score = -30;
+        return result;
+    }
+
+    const auto scratch_ref = reinterpret_cast<FRHITexture2D**>(scratch);
+    const auto returned_scratch = texture_ref == scratch_ref;
+
+    if (returned_scratch) {
+        result.mode = sdk::FRenderTarget::RenderTargetTextureGetterMode::OutParamRef;
     }
 
     if ((((uintptr_t)texture_ref) & (sizeof(void*) - 1)) != 0) {
-        return -220;
+        result.score = -220;
+        return result;
     }
 
     if (IsBadReadPtr(texture_ref, sizeof(void*))) {
-        return -220;
+        result.score = -220;
+        return result;
     }
 
     int score = 20;
-    const auto texture_ref_ptr = (uintptr_t)texture_ref;
-    const auto rt_ptr = (uintptr_t)rt;
-
-    // FRenderTarget::GetRenderTargetTexture should normally return an address to
-    // a pointer field on the target object. If it's far away from `this`, treat
-    // it as suspicious to avoid selecting unrelated getters with similar shape.
-    if (texture_ref_ptr >= rt_ptr && texture_ref_ptr < rt_ptr + 0x4000) {
-        score += 80;
+    if (returned_scratch) {
+        // Returning our scratch pointer means the function is likely using an out-parameter ABI.
+        score += 110;
     } else {
-        score -= 60;
+        const auto texture_ref_ptr = (uintptr_t)texture_ref;
+        const auto rt_ptr = (uintptr_t)rt;
+
+        // FRenderTarget::GetRenderTargetTexture should normally return an address to
+        // a pointer field on the target object. If it's far away from `this`, treat
+        // it as suspicious to avoid selecting unrelated getters with similar shape.
+        if (texture_ref_ptr >= rt_ptr && texture_ref_ptr < rt_ptr + 0x4000) {
+            score += 80;
+        } else {
+            score -= 60;
+        }
     }
 
     auto* texture = *texture_ref;
 
     if (texture == nullptr) {
         // Null may still be valid (for example before first render).
-        return score + 5;
+        result.score = score + 5;
+        return result;
     }
 
     const auto texture_ptr = (uintptr_t)texture;
     if (texture_ptr < 0x10000 || IsBadReadPtr((void*)texture_ptr, sizeof(void*))) {
-        return -160;
+        result.score = -160;
+        return result;
     }
 
     score += 30;
@@ -172,11 +200,13 @@ int score_runtime_probe(const sdk::FRenderTarget* rt, uintptr_t fn) {
     __try {
         vtable = *(uintptr_t*)texture_ptr;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -160;
+        result.score = -160;
+        return result;
     }
 
     if (vtable == 0 || IsBadReadPtr((void*)vtable, sizeof(void*))) {
-        return -140;
+        result.score = -140;
+        return result;
     }
 
     score += 25;
@@ -196,7 +226,8 @@ int score_runtime_probe(const sdk::FRenderTarget* rt, uintptr_t fn) {
         score -= 30;
     }
 
-    return score;
+    result.score = score;
+    return result;
 }
 }
 
@@ -275,6 +306,7 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
     uint32_t best_index = 0;
     uintptr_t best_fn = 0;
     std::optional<int32_t> best_disp{};
+    RenderTargetTextureGetterMode best_mode = RenderTargetTextureGetterMode::DirectRef;
 
     // Skip destructor slots and probe a larger range.
     for (uint32_t i = 1; i <= 48; ++i) try {
@@ -292,16 +324,18 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
             continue;
         }
 
-        const auto probe_score = score_runtime_probe(rt, resolved_fn);
+        const auto probe = score_runtime_probe(rt, resolved_fn);
+        const auto probe_score = probe.score;
         const auto total_score = shape_score + probe_score;
 
         SPDLOG_INFO(
-            "  FRenderTarget::GetRenderTargetTexture candidate vtable[{}]: shape={} probe={} total={} disp={}",
+            "  FRenderTarget::GetRenderTargetTexture candidate vtable[{}]: shape={} probe={} total={} disp={} mode={}",
             i,
             shape_score,
             probe_score,
             total_score,
-            disp.has_value() ? std::to_string(*disp) : std::string{"n/a"}
+            disp.has_value() ? std::to_string(*disp) : std::string{"n/a"},
+            getter_mode_to_string(probe.mode)
         );
 
         if (probe_score > best_probe || (probe_score == best_probe && total_score > best_score)) {
@@ -310,6 +344,7 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
             best_index = i;
             best_fn = resolved_fn;
             best_disp = disp;
+            best_mode = probe.mode;
         }
 
         const bool strong_confidence = probe_score >= 160 || (probe_score >= 120 && total_score >= 220);
@@ -322,8 +357,9 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
             *disp <= 0x400;
 
         if (strong_confidence || shf_confidence) {
-            SPDLOG_INFO("Found FRenderTarget::GetRenderTargetTexture vtable index: {} (shape {} probe {} total {})", i, shape_score, probe_score, total_score);
+            SPDLOG_INFO("Found FRenderTarget::GetRenderTargetTexture vtable index: {} (shape {} probe {} total {} mode {})", i, shape_score, probe_score, total_score, getter_mode_to_string(probe.mode));
             s_get_render_target_texture_index = i;
+            s_get_render_target_texture_mode = probe.mode;
             return true;
         }
     } catch(...) {
@@ -349,6 +385,7 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
             best_disp.has_value() ? std::to_string(*best_disp) : std::string{"n/a"}
         );
         s_get_render_target_texture_index = best_index;
+        s_get_render_target_texture_mode = best_mode;
         return true;
     }
 
