@@ -494,6 +494,9 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
         return nullptr;
     }
 
+    static std::atomic<bool> s_logged_direct_fallback{false};
+    static std::atomic<uint32_t> s_last_logged_ref_offset{0};
+
     const auto texture_ptr = reinterpret_cast<uintptr_t>(texture);
     if (texture_ptr < 0x10000 || IsBadReadPtr((void*)texture_ptr, sizeof(void*))) {
         return nullptr;
@@ -512,6 +515,10 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
     }
 
     if (void* resolved = resolve_d3d_resource_candidate((void*)texture); resolved != nullptr) {
+        if (!s_logged_direct_fallback.exchange(true)) {
+            SPDLOG_INFO("SHf: resolved native resource via direct FRHITexture fallback");
+        }
+
         std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
         g_shf_native_fallback_cache[texture_ptr] = resolved;
         return resolved;
@@ -542,6 +549,11 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
 
         if (void* resolved = resolve_d3d_resource_candidate(candidate); resolved != nullptr) {
             g_shf_texture_reference_offset.store(offset);
+            if (s_last_logged_ref_offset.load() != offset) {
+                s_last_logged_ref_offset.store(offset);
+                SPDLOG_INFO("SHf: resolved native resource via reference offset 0x{:x}", offset);
+            }
+
             std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
             g_shf_native_fallback_cache[texture_ptr] = resolved;
             return resolved;
@@ -550,6 +562,11 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
         if (g_native_resource_recursion_depth < 4) {
             if (void* resolved = ((const FRHITexture*)candidate)->get_native_resource(); resolved != nullptr) {
                 g_shf_texture_reference_offset.store(offset);
+                if (s_last_logged_ref_offset.load() != offset) {
+                    s_last_logged_ref_offset.store(offset);
+                    SPDLOG_INFO("SHf: resolved native resource via recursive reference offset 0x{:x}", offset);
+                }
+
                 std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
                 g_shf_native_fallback_cache[texture_ptr] = resolved;
                 return resolved;
