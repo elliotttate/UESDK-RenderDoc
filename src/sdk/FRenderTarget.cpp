@@ -196,6 +196,18 @@ RuntimeProbeResult score_runtime_probe(const sdk::FRenderTarget* rt, uintptr_t f
 
     score += 30;
 
+    // Render-target texture objects should normally be heap allocations. If we
+    // land on module image memory here, this is often a false-positive getter.
+    if (const auto texture_module = utility::get_module_within(texture_ptr); texture_module.has_value()) {
+        const auto module_addr = reinterpret_cast<uintptr_t>(*texture_module);
+
+        if (module_addr == reinterpret_cast<uintptr_t>(utility::get_executable())) {
+            score -= is_shf_executable() ? 220 : 140;
+        } else {
+            score -= 90;
+        }
+    }
+
     uintptr_t vtable = 0;
     __try {
         vtable = *(uintptr_t*)texture_ptr;
@@ -329,8 +341,9 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
         const auto total_score = shape_score + probe_score;
 
         SPDLOG_INFO(
-            "  FRenderTarget::GetRenderTargetTexture candidate vtable[{}]: shape={} probe={} total={} disp={} mode={}",
+            "  FRenderTarget::GetRenderTargetTexture candidate vtable[{}]: fn={:x} shape={} probe={} total={} disp={} mode={}",
             i,
+            resolved_fn,
             shape_score,
             probe_score,
             total_score,
