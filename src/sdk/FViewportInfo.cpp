@@ -694,8 +694,18 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
 
             if (const auto candidate = resolve_direct_texture_candidate(raw_ptr); candidate != nullptr) {
                 const auto candidate_ptr = (uintptr_t)candidate;
-                if (seen_candidates.insert(candidate_ptr).second && is_viable_rhi_texture(candidate_ptr)) {
-                    SPDLOG_INFO("Using direct FViewportInfo texture offset: 0x{:x}", offset);
+                const bool has_native_resource = is_viable_rhi_texture(candidate_ptr);
+                const bool shf_provisional_candidate = is_shf && is_probable_rhi_object(candidate_ptr);
+
+                if (seen_candidates.insert(candidate_ptr).second && (has_native_resource || shf_provisional_candidate)) {
+                    if (shf_provisional_candidate && !has_native_resource) {
+                        SPDLOG_INFO(
+                            "Using provisional direct FViewportInfo texture offset: 0x{:x} (no native resource yet)",
+                            offset
+                        );
+                    } else {
+                        SPDLOG_INFO("Using direct FViewportInfo texture offset: 0x{:x}", offset);
+                    }
                     return true;
                 }
             }
