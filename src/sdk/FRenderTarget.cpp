@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <mutex>
 #include <string_view>
 
 #include <utility/Module.hpp>
@@ -298,6 +299,14 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
     }
 
     if (rt == nullptr) {
+        return false;
+    }
+
+    if (is_shf_executable()) {
+        static std::once_flag s_shf_skip_log_once{};
+        std::call_once(s_shf_skip_log_once, []() {
+            SPDLOG_WARN("SHf detected: skipping FRenderTarget::GetRenderTargetTexture vtable probing for stability.");
+        });
         return false;
     }
 

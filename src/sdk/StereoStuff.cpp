@@ -728,6 +728,21 @@ void* FRHITexture::get_native_resource() const {
         return nullptr;
     }
 
+    // SHf is extremely sensitive to calling arbitrary FRHITexture virtuals while
+    // probing for GetNativeResource. Stay on the non-invasive fallback path only.
+    if (is_shf_executable()) {
+        static std::once_flag s_shf_fallback_only_log_once{};
+        std::call_once(s_shf_fallback_only_log_once, []() {
+            SPDLOG_INFO("SHf: using fallback-only FRHITexture::GetNativeResource path.");
+        });
+
+        if (void* fallback = try_shf_native_resource_fallback(this); fallback != nullptr) {
+            return fallback;
+        }
+
+        return nullptr;
+    }
+
     void* vtable_raw = nullptr;
     if (!try_read_ptr(this, &vtable_raw) || vtable_raw == nullptr) {
         SPDLOG_ERROR("FRHITexture vtable is null or unreadable");
