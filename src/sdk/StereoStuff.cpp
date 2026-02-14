@@ -728,12 +728,19 @@ void* FRHITexture::get_native_resource() const {
         return nullptr;
     }
 
-    const bool is_shf = is_shf_executable();
-    if (is_shf) {
-        static std::once_flag s_shf_conservative_probe_log_once{};
-        std::call_once(s_shf_conservative_probe_log_once, []() {
-            SPDLOG_INFO("SHf: enabling conservative FRHITexture::GetNativeResource probing.");
+    // SHf is extremely sensitive to calling arbitrary FRHITexture virtuals while
+    // probing for GetNativeResource. Stay on the non-invasive fallback path only.
+    if (is_shf_executable()) {
+        static std::once_flag s_shf_fallback_only_log_once{};
+        std::call_once(s_shf_fallback_only_log_once, []() {
+            SPDLOG_INFO("SHf: using fallback-only FRHITexture::GetNativeResource path.");
         });
+
+        if (void* fallback = try_shf_native_resource_fallback(this); fallback != nullptr) {
+            return fallback;
+        }
+
+        return nullptr;
     }
 
     void* vtable_raw = nullptr;
@@ -1045,6 +1052,8 @@ void* FRHITexture::get_native_resource() const {
         g_native_resource_cache.erase(vtable_key);
         return nullptr;
     }
+
+    const bool is_shf = is_shf_executable();
 
     uint8_t filler_data[0x100]{};
     void* result = nullptr;
