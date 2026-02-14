@@ -303,11 +303,10 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
     }
 
     if (is_shf_executable()) {
-        static std::once_flag s_shf_skip_log_once{};
-        std::call_once(s_shf_skip_log_once, []() {
-            SPDLOG_WARN("SHf detected: skipping FRenderTarget::GetRenderTargetTexture vtable probing for stability.");
+        static std::once_flag s_shf_probe_log_once{};
+        std::call_once(s_shf_probe_log_once, []() {
+            SPDLOG_INFO("SHf detected: enabling conservative FRenderTarget::GetRenderTargetTexture probing.");
         });
-        return false;
     }
 
     static std::atomic<uint64_t> s_last_scan_tick{0};
