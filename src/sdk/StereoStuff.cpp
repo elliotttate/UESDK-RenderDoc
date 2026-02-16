@@ -41,6 +41,11 @@ struct NativeResourceSelection {
 
 bool try_read_ptr(const void* address, void** out);
 bool is_d3d_resource_ptr(void* candidate);
+bool try_get_d3d12_resource_desc(void* candidate, D3D12_RESOURCE_DESC& out_desc);
+bool is_d3d11_texture_resource_ptr(void* candidate);
+bool is_d3d12_viable_texture_resource_ptr(void* candidate);
+bool is_shf_viable_texture_resource_ptr(void* candidate);
+void* sanitize_shf_texture_resource_candidate(void* candidate, const char* source);
 bool has_plausible_rhi_header(void* candidate);
 bool has_plausible_texture_vtable(void* candidate);
 void* resolve_d3d_resource_candidate(void* candidate);
@@ -224,6 +229,131 @@ bool supports_resource_iid(void* candidate, REFIID iid) {
     }
 
     return false;
+}
+
+bool try_get_d3d12_resource_desc(void* candidate, D3D12_RESOURCE_DESC& out_desc) {
+    if (candidate == nullptr || IsBadReadPtr(candidate, sizeof(void*))) {
+        return false;
+    }
+
+    auto* unknown = static_cast<IUnknown*>(candidate);
+    ID3D12Resource* resource = nullptr;
+    HRESULT hr = E_FAIL;
+
+    __try {
+        hr = unknown->QueryInterface(__uuidof(ID3D12Resource), (void**)&resource);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+
+    if (FAILED(hr) || resource == nullptr) {
+        return false;
+    }
+
+    bool got_desc = false;
+    __try {
+        out_desc = resource->GetDesc();
+        got_desc = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        got_desc = false;
+    }
+
+    resource->Release();
+    return got_desc;
+}
+
+bool is_d3d11_texture_resource_ptr(void* candidate) {
+    if (candidate == nullptr || IsBadReadPtr(candidate, sizeof(void*))) {
+        return false;
+    }
+
+    auto* unknown = static_cast<IUnknown*>(candidate);
+    ID3D11Texture2D* texture = nullptr;
+    HRESULT hr = E_FAIL;
+
+    __try {
+        hr = unknown->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&texture);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+
+    if (FAILED(hr) || texture == nullptr) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC desc{};
+    bool got_desc = false;
+    __try {
+        texture->GetDesc(&desc);
+        got_desc = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        got_desc = false;
+    }
+
+    texture->Release();
+
+    return got_desc &&
+        desc.Width > 0 &&
+        desc.Height > 0 &&
+        desc.ArraySize >= 1;
+}
+
+bool is_d3d12_viable_texture_resource_ptr(void* candidate) {
+    D3D12_RESOURCE_DESC desc{};
+    if (!try_get_d3d12_resource_desc(candidate, desc)) {
+        return false;
+    }
+
+    // SHf frequently returns D3D12 buffers from fallback probing. Those are not
+    // valid game/color sources for UEVR sampling and must be rejected.
+    return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        desc.Width > 0 &&
+        desc.Height > 0 &&
+        desc.DepthOrArraySize >= 1 &&
+        (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
+}
+
+bool is_shf_viable_texture_resource_ptr(void* candidate) {
+    if (!is_d3d_resource_ptr(candidate)) {
+        return false;
+    }
+
+    if (is_d3d12_viable_texture_resource_ptr(candidate)) {
+        return true;
+    }
+
+    return is_d3d11_texture_resource_ptr(candidate);
+}
+
+void* sanitize_shf_texture_resource_candidate(void* candidate, const char* source) {
+    if (candidate == nullptr) {
+        return nullptr;
+    }
+
+    if (is_shf_viable_texture_resource_ptr(candidate)) {
+        return candidate;
+    }
+
+    static std::atomic<bool> logged_once{false};
+    if (!logged_once.exchange(true)) {
+        D3D12_RESOURCE_DESC desc{};
+        if (try_get_d3d12_resource_desc(candidate, desc)) {
+            SPDLOG_INFO(
+                "SHf: ignoring non-viable D3D12 native resource candidate from {} (dim={}, array={}, flags=0x{:x})",
+                source != nullptr ? source : "unknown",
+                (uint32_t)desc.Dimension,
+                desc.DepthOrArraySize,
+                (uint32_t)desc.Flags
+            );
+        } else {
+            SPDLOG_INFO(
+                "SHf: ignoring non-viable native resource candidate from {}",
+                source != nullptr ? source : "unknown"
+            );
+        }
+    }
+
+    return nullptr;
 }
 
 bool is_d3d_resource_ptr(void* candidate) {
@@ -555,7 +685,7 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
         std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
         const auto it = g_shf_native_fallback_cache.find(texture_ptr);
         if (it != g_shf_native_fallback_cache.end()) {
-            if (it->second != nullptr && is_d3d_resource_ptr(it->second)) {
+            if (it->second != nullptr && is_shf_viable_texture_resource_ptr(it->second)) {
                 return it->second;
             }
 
@@ -563,7 +693,10 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
         }
     }
 
-    if (void* resolved = resolve_d3d_resource_candidate((void*)texture); resolved != nullptr) {
+    if (void* resolved = sanitize_shf_texture_resource_candidate(
+            resolve_d3d_resource_candidate((void*)texture),
+            "direct FRHITexture fallback");
+        resolved != nullptr) {
         if (!s_logged_direct_fallback.exchange(true)) {
             SPDLOG_INFO("SHf: resolved native resource via direct FRHITexture fallback");
         }
@@ -573,7 +706,10 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
         return resolved;
     }
 
-    if (void* resolved = scan_object_for_d3d_resource((void*)texture, 0x200); resolved != nullptr) {
+    if (void* resolved = sanitize_shf_texture_resource_candidate(
+            scan_object_for_d3d_resource((void*)texture, 0x200),
+            "FRHITexture field scan");
+        resolved != nullptr) {
         if (!s_logged_texture_object_scan.exchange(true)) {
             SPDLOG_INFO("SHf: resolved native resource by scanning FRHITexture object fields");
         }
@@ -606,7 +742,10 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
             continue;
         }
 
-        if (void* resolved = resolve_d3d_resource_candidate(candidate); resolved != nullptr) {
+        if (void* resolved = sanitize_shf_texture_resource_candidate(
+                resolve_d3d_resource_candidate(candidate),
+                "reference offset");
+            resolved != nullptr) {
             g_shf_texture_reference_offset.store(offset);
             if (s_last_logged_ref_offset.load() != offset) {
                 s_last_logged_ref_offset.store(offset);
@@ -618,7 +757,10 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
             return resolved;
         }
 
-        if (void* resolved = scan_object_for_d3d_resource(candidate, 0x300); resolved != nullptr) {
+        if (void* resolved = sanitize_shf_texture_resource_candidate(
+                scan_object_for_d3d_resource(candidate, 0x300),
+                "reference wrapper scan");
+            resolved != nullptr) {
             g_shf_texture_reference_offset.store(offset);
             if (s_last_logged_ref_offset.load() != offset) {
                 s_last_logged_ref_offset.store(offset);
@@ -631,7 +773,10 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
         }
 
         if (g_native_resource_recursion_depth < 4) {
-            if (void* resolved = ((const FRHITexture*)candidate)->get_native_resource(); resolved != nullptr) {
+            if (void* resolved = sanitize_shf_texture_resource_candidate(
+                    ((const FRHITexture*)candidate)->get_native_resource(),
+                    "reference recursive");
+                resolved != nullptr) {
                 g_shf_texture_reference_offset.store(offset);
                 if (s_last_logged_ref_offset.load() != offset) {
                     s_last_logged_ref_offset.store(offset);
@@ -655,7 +800,10 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
             continue;
         }
 
-        if (void* resolved = resolve_d3d_resource_candidate(candidate); resolved != nullptr) {
+        if (void* resolved = sanitize_shf_texture_resource_candidate(
+                resolve_d3d_resource_candidate(candidate),
+                "extended reference");
+            resolved != nullptr) {
             g_shf_texture_reference_offset.store((uint32_t)offset);
             if (s_last_logged_ref_offset.load() != offset) {
                 s_last_logged_ref_offset.store((uint32_t)offset);
@@ -667,7 +815,10 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
             return resolved;
         }
 
-        if (void* resolved = scan_object_for_d3d_resource(candidate, 0x300); resolved != nullptr) {
+        if (void* resolved = sanitize_shf_texture_resource_candidate(
+                scan_object_for_d3d_resource(candidate, 0x300),
+                "extended wrapper scan");
+            resolved != nullptr) {
             g_shf_texture_reference_offset.store((uint32_t)offset);
             if (s_last_logged_ref_offset.load() != offset) {
                 s_last_logged_ref_offset.store((uint32_t)offset);
@@ -680,7 +831,10 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
         }
 
         if (g_native_resource_recursion_depth < 4 && has_plausible_texture_vtable(candidate)) {
-            if (void* resolved = ((const FRHITexture*)candidate)->get_native_resource(); resolved != nullptr) {
+            if (void* resolved = sanitize_shf_texture_resource_candidate(
+                    ((const FRHITexture*)candidate)->get_native_resource(),
+                    "extended recursive");
+                resolved != nullptr) {
                 g_shf_texture_reference_offset.store((uint32_t)offset);
                 if (s_last_logged_ref_offset.load() != offset) {
                     s_last_logged_ref_offset.store((uint32_t)offset);
