@@ -22,15 +22,7 @@ public:
         return *(FTextureResource**)((uintptr_t)this + s_render_resource_offset.value());
     }
 
-    FRHITexture2D* get_texture_rhi() const {
-        const auto resource = get_resource();
-
-        if (resource == nullptr) {
-            return nullptr;
-        }
-
-        return resource->get_texture_rhi();
-    }
+    FRHITexture2D* get_texture_rhi() const;
 
 protected:
     static inline std::optional<uint32_t> s_render_resource_offset{};

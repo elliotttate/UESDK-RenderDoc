@@ -21,14 +21,23 @@ bool FTexture::update_rhi_resource_offset_texture2d(FTexture* tex) {
         return false;
     }
 
-    for (uint32_t j = 0; j < 0x100; j += sizeof(void*)) try {
+    // UE5.4 titles can place TextureRHI past the legacy first 0x100 bytes.
+    // Probe a wider span so render-resource discovery can converge.
+    constexpr uint32_t probe_limit = 0x400;
+
+    for (uint32_t j = 0; j < probe_limit; j += sizeof(void*)) try {
         const auto candidate = *(void***)((uintptr_t)tex + j);
 
         if (candidate == nullptr) {
             continue;
         }
 
-        if (*candidate == vtable) {
+        const auto candidate_vtable = *candidate;
+        if (candidate_vtable == nullptr) {
+            continue;
+        }
+
+        if (candidate_vtable == vtable) {
             SPDLOG_INFO("Found FTexture::TextureRHI offset: {:x}", j);
             s_rhi_resource_offset = j;
             return true;

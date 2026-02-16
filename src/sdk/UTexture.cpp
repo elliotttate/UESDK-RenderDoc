@@ -1,13 +1,116 @@
+#include <Windows.h>
 #include <spdlog/spdlog.h>
+#include <utility>
 
 #include "UObjectArray.hpp"
 #include "StereoStuff.hpp"
 
 #include "UTexture.hpp"
 
+namespace {
+std::optional<uint32_t> s_texture_rhi_direct_offset{};
+std::optional<std::pair<uint32_t, uint32_t>> s_texture_rhi_indirect_offsets{};
+
+bool try_read_ptr(uintptr_t address, uintptr_t& out_value) {
+    if (address == 0) {
+        out_value = 0;
+        return false;
+    }
+
+    __try {
+        out_value = *(uintptr_t*)address;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_value = 0;
+        return false;
+    }
+}
+
+FRHITexture2D* as_known_texture(uintptr_t candidate_value) {
+    if (candidate_value == 0 || candidate_value == UINTPTR_MAX) {
+        return nullptr;
+    }
+
+    const auto expected_vtable = (uintptr_t)FRHITexture2D::get_vtable();
+
+    if (expected_vtable == 0) {
+        return nullptr;
+    }
+
+    uintptr_t candidate_vtable = 0;
+    if (!try_read_ptr(candidate_value, candidate_vtable) || candidate_vtable != expected_vtable) {
+        return nullptr;
+    }
+
+    return (FRHITexture2D*)candidate_value;
+}
+}
+
 namespace sdk {
 UClass* UTexture::static_class() {
     return sdk::find_uobject<sdk::UClass>(L"Class /Script/Engine.Texture");
+}
+
+FRHITexture2D* UTexture::get_texture_rhi() const {
+    if (const auto resource = get_resource(); resource != nullptr) {
+        if (const auto texture_rhi = resource->get_texture_rhi(); texture_rhi != nullptr) {
+            return texture_rhi;
+        }
+    }
+
+    if (s_texture_rhi_direct_offset) {
+        uintptr_t candidate = 0;
+        if (try_read_ptr((uintptr_t)this + s_texture_rhi_direct_offset.value(), candidate)) {
+            if (const auto texture = as_known_texture(candidate); texture != nullptr) {
+                return texture;
+            }
+        }
+    }
+
+    if (s_texture_rhi_indirect_offsets) {
+        uintptr_t holder = 0;
+        if (try_read_ptr((uintptr_t)this + s_texture_rhi_indirect_offsets->first, holder)) {
+            uintptr_t candidate = 0;
+            if (try_read_ptr(holder + s_texture_rhi_indirect_offsets->second, candidate)) {
+                if (const auto texture = as_known_texture(candidate); texture != nullptr) {
+                    return texture;
+                }
+            }
+        }
+    }
+
+    // SHf can expose TextureRHI via nested wrappers without a stable
+    // UTexture::PrivateResource pointer. Scan once and cache the path.
+    constexpr uint32_t outer_limit = 0x600;
+    constexpr uint32_t inner_limit = 0x200;
+
+    for (uint32_t outer = sizeof(void*); outer < outer_limit; outer += sizeof(void*)) {
+        uintptr_t outer_value = 0;
+        if (!try_read_ptr((uintptr_t)this + outer, outer_value)) {
+            continue;
+        }
+
+        if (const auto direct_texture = as_known_texture(outer_value); direct_texture != nullptr) {
+            s_texture_rhi_direct_offset = outer;
+            SPDLOG_INFO("Found UTexture::TextureRHI direct offset: {:x}", outer);
+            return direct_texture;
+        }
+
+        for (uint32_t inner = 0; inner < inner_limit; inner += sizeof(void*)) {
+            uintptr_t nested_value = 0;
+            if (!try_read_ptr(outer_value + inner, nested_value)) {
+                continue;
+            }
+
+            if (const auto nested_texture = as_known_texture(nested_value); nested_texture != nullptr) {
+                s_texture_rhi_indirect_offsets = std::make_pair(outer, inner);
+                SPDLOG_INFO("Found UTexture::TextureRHI nested path: {:x} -> {:x}", outer, inner);
+                return nested_texture;
+            }
+        }
+    }
+
+    return nullptr;
 }
 
 bool UTexture::update_render_resource_offset_texture2d(UTexture* tex) {
@@ -26,7 +129,11 @@ bool UTexture::update_render_resource_offset_texture2d(UTexture* tex) {
         return false;
     }
 
-    for (uint32_t i = sizeof(void*); i < 0x200; i += sizeof(void*)) try {
+    // UE5.4 can place the private render-resource pointer beyond 0x200.
+    // Probe a wider span to avoid permanent "scene capture not ready" fallback.
+    constexpr uint32_t probe_limit = 0x600;
+
+    for (uint32_t i = sizeof(void*); i < probe_limit; i += sizeof(void*)) try {
         const auto rtt_resource = *(sdk::FTexture**)((uintptr_t)tex + i);
 
         if (rtt_resource == nullptr) {

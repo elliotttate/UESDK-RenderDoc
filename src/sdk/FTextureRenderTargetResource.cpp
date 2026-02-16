@@ -14,7 +14,9 @@ bool FTextureRenderTargetResource::update_render_target_vtable_offset(FTextureRe
         return false;
     }
 
-    for (uint32_t i = sizeof(void*); i < 0x200; i += sizeof(void*)) try {
+    constexpr uint32_t probe_limit = 0x400;
+
+    for (uint32_t i = sizeof(void*); i < probe_limit; i += sizeof(void*)) try {
         const auto candidate_vtable = *(void***)((uintptr_t)tex + i);
 
         if (candidate_vtable == nullptr || IsBadReadPtr(candidate_vtable, sizeof(void*))) {
