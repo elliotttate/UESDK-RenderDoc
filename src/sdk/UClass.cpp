@@ -20,6 +20,32 @@
 #include "UClass.hpp"
 
 namespace sdk {
+namespace {
+std::optional<uint32_t> get_reflected_member_offset(UStruct* owner, std::wstring_view member_name) {
+    if (owner == nullptr) {
+        return std::nullopt;
+    }
+
+    // UE5.7+ reflects several engine-core link members (SuperStruct/Children/Next/CDO).
+    // Prefer reflected offsets when available and fall back to brute-force heuristics otherwise.
+    if (const auto prop = owner->find_property(member_name); prop != nullptr) {
+        const auto offset = prop->get_offset();
+        if (offset >= 0) {
+            return (uint32_t)offset;
+        }
+    }
+
+    if (const auto uprop = owner->find_uproperty(member_name); uprop != nullptr) {
+        const auto offset = uprop->get_offset();
+        if (offset >= 0) {
+            return (uint32_t)offset;
+        }
+    }
+
+    return std::nullopt;
+}
+}
+
 UClass* UField::static_class() {
     return (UClass*)sdk::find_uobject(L"Class /Script/CoreUObject.Field");
 }
@@ -465,6 +491,27 @@ void UStruct::update_offsets() {
     const auto child_search_start = found_super_struct ? s_super_struct_offset + sizeof(void*) : sdk::UObjectBase::get_class_size();
 
     UStruct::resolve_field_offsets(child_search_start);
+
+    if (const auto reflected_super = get_reflected_member_offset(struct_class, L"SuperStruct")) {
+        s_super_struct_offset = *reflected_super;
+        SPDLOG_INFO("[UStruct] Using reflected SuperStruct offset 0x{:X}", s_super_struct_offset);
+    }
+
+    if (const auto reflected_children = get_reflected_member_offset(struct_class, L"Children")) {
+        s_children_offset = *reflected_children;
+        SPDLOG_INFO("[UStruct] Using reflected Children offset 0x{:X}", s_children_offset);
+    }
+
+    if (const auto reflected_child_properties = get_reflected_member_offset(struct_class, L"ChildProperties")) {
+        s_child_properties_offset = *reflected_child_properties;
+        SPDLOG_INFO("[UStruct] Using reflected ChildProperties offset 0x{:X}", s_child_properties_offset);
+    }
+
+    if (const auto reflected_next = get_reflected_member_offset(field_class, L"Next")) {
+        UField::s_next_offset = *reflected_next;
+        SPDLOG_INFO("[UField] Using reflected Next offset 0x{:X}", UField::s_next_offset);
+    }
+
     UStruct::resolve_function_offsets(child_search_start);
 
     UField::update_offsets();
@@ -490,6 +537,12 @@ void UClass::update_offsets() {
 
     if (object_class == nullptr || field_class == nullptr || struct_class == nullptr) {
         SPDLOG_ERROR("[UClass] Failed to find UObject/UStruct/UField!");
+        return;
+    }
+
+    if (const auto reflected_cdo = get_reflected_member_offset(UClass::static_class(), L"ClassDefaultObject")) {
+        s_default_object_offset = *reflected_cdo;
+        SPDLOG_INFO("[UClass] Using reflected ClassDefaultObject offset 0x{:X}", s_default_object_offset);
         return;
     }
 

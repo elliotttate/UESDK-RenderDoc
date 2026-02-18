@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <array>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <spdlog/spdlog.h>
@@ -13,197 +16,222 @@
 // is GetNativeResource.
 void* FRHITexture::get_native_resource() const {
     static std::optional<uintptr_t> offset_to_resource{};
-    static std::optional<size_t> vtable_index{};
+    static std::unordered_map<uintptr_t, size_t> resolved_index_by_vtable{};
+
+    auto try_read_ptr_nothrow = [](uintptr_t address, void*& out) noexcept {
+        __try {
+            out = *(void**)address;
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out = nullptr;
+            return false;
+        }
+    };
+
+    auto is_vtable_d3d = [](std::string_view module_path_lower) {
+        return module_path_lower.ends_with("d3d11.dll") ||
+            module_path_lower.ends_with("d3d12.dll") ||
+            module_path_lower.ends_with("d3d12core.dll") ||
+            module_path_lower.ends_with("dxgi.dll") ||
+            module_path_lower.ends_with("d3d12sdklayers.dll") ||
+            module_path_lower.ends_with("d3d11_1sdklayers.dll") ||
+            module_path_lower.ends_with("d3d11_2sdklayers.dll") ||
+            module_path_lower.ends_with("d3d11_3sdklayers.dll") ||
+            module_path_lower.ends_with("d3d11on12.dll");
+    };
+
+    auto classify_native_resource = [&](void* potential_resource) -> bool {
+        if (potential_resource == nullptr || IsBadReadPtr(potential_resource, sizeof(void*))) {
+            return false;
+        }
+
+        void* potential_vtable{};
+        if (!try_read_ptr_nothrow((uintptr_t)potential_resource, potential_vtable) ||
+            potential_vtable == nullptr ||
+            IsBadReadPtr(potential_vtable, sizeof(void*)))
+        {
+            return false;
+        }
+
+        const auto module_within = utility::get_module_within(potential_vtable);
+
+        if (module_within) {
+            if (const auto module_path = utility::get_module_path(*module_within)) {
+                auto module_path_lower = std::string(*module_path);
+                std::transform(module_path_lower.begin(), module_path_lower.end(), module_path_lower.begin(), ::tolower);
+
+                if (is_vtable_d3d(module_path_lower)) {
+                    return true;
+                }
+            }
+        }
+
+        // Some versions can wrap the native resource. Search nearby pointers for a D3D-backed object.
+        constexpr uintptr_t kMaxWrapperScanOffset = 0x800;
+
+        for (uintptr_t offset = sizeof(void*); offset <= kMaxWrapperScanOffset; offset += sizeof(void*)) {
+            void* wrapped_resource{};
+            if (!try_read_ptr_nothrow((uintptr_t)potential_resource + offset, wrapped_resource)) {
+                continue;
+            }
+
+            if (wrapped_resource == nullptr || IsBadReadPtr(wrapped_resource, sizeof(void*))) {
+                continue;
+            }
+
+            void* wrapped_vtable_raw{};
+            if (!try_read_ptr_nothrow((uintptr_t)wrapped_resource, wrapped_vtable_raw)) {
+                continue;
+            }
+
+            auto wrapped_vtable = (void**)wrapped_vtable_raw;
+            if (wrapped_vtable == nullptr || IsBadReadPtr(wrapped_vtable, sizeof(void*))) {
+                continue;
+            }
+
+            const auto wrapped_module = utility::get_module_within(wrapped_vtable);
+
+            if (!wrapped_module) {
+                continue;
+            }
+
+            const auto wrapped_module_path = utility::get_module_path(*wrapped_module);
+
+            if (!wrapped_module_path) {
+                continue;
+            }
+
+            auto wrapped_module_path_lower = std::string(*wrapped_module_path);
+            std::transform(wrapped_module_path_lower.begin(), wrapped_module_path_lower.end(), wrapped_module_path_lower.begin(), ::tolower);
+
+            if (is_vtable_d3d(wrapped_module_path_lower)) {
+                offset_to_resource = offset;
+                return true;
+            }
+        }
+
+        return false;
+    };
+
+    const auto vtable = *(void* (***)(const FRHITexture*))this;
+
+    if (vtable == nullptr || IsBadReadPtr(vtable, sizeof(void*) * 8)) {
+        return nullptr;
+    }
+
+    const auto vtable_addr = (uintptr_t)vtable;
+
+    // Invalid heap-like vtables are often from false-positive object picks during hook scanning.
+    // Never cache those globally.
+    if (!utility::get_module_within(vtable).has_value()) {
+        return nullptr;
+    }
+
+    auto call_get_native_candidate = [&](size_t index) -> void* {
+        if (IsBadReadPtr(vtable, sizeof(void*) * (index + 1))) {
+            return nullptr;
+        }
+
+        const auto fn_raw = vtable[index];
+        if (fn_raw == nullptr || IsBadReadPtr(fn_raw, 1)) {
+            return nullptr;
+        }
+
+        using CandidateFn = void* (__fastcall*)(const FRHITexture*);
+        auto fn = (CandidateFn)fn_raw;
+
+        void* result{};
+        __try {
+            result = fn(this);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return nullptr;
+        }
+
+        return result;
+    };
 
     auto resolve_vtable_index = [&](const FRHITexture* tex) -> std::optional<size_t> {
         ZoneScopedN("FRHITexture::get_native_resource resolve_vtable_index");
         SPDLOG_INFO("Attempting to get vtable index for FRHITexture::GetNativeResource");
 
-        auto vtable = *(void* (***)(const FRHITexture*, void*))tex;
+        try {
+            const auto vtable_module = utility::get_module_within(vtable);
 
-        if (vtable == nullptr) {
-            SPDLOG_ERROR("FRHITexture vtable is null");
-            return std::nullopt;
-        }
-
-        const auto vtable_module = utility::get_module_within(vtable);
-
-        if (vtable_module) {
-            SPDLOG_INFO(" Vtable: {:x} (rel {:x})", (uintptr_t)vtable, (uintptr_t)vtable - (uintptr_t)*vtable_module);
-        } else {
-            SPDLOG_INFO(" Vtable: {:x} (could not detect module)", (uintptr_t)vtable);
-        }
-
-        auto is_vtable_d3d = [](std::string_view module_path_lower) {
-            return module_path_lower.ends_with("d3d11.dll") ||
-                module_path_lower.ends_with("d3d12.dll") ||
-                module_path_lower.ends_with("d3d12core.dll") ||
-                module_path_lower.ends_with("dxgi.dll") ||
-                module_path_lower.ends_with("d3d12sdklayers.dll") ||
-                module_path_lower.ends_with("d3d11_1sdklayers.dll") ||
-                module_path_lower.ends_with("d3d11_2sdklayers.dll") ||
-                module_path_lower.ends_with("d3d11_3sdklayers.dll") ||
-                module_path_lower.ends_with("d3d11on12.dll");
-        };
-
-        std::unordered_set<uintptr_t> seen_vtables{};
-
-        constexpr auto kFirstProbeIndex = 2;
-        constexpr auto kMaxProbeIndex = 32;
-        constexpr uintptr_t kMaxWrapperScanOffset = 0x200;
-
-        // Start at 1 to skip over the destructor.
-        // Start at 2 to skip over some weird function that also calls the destructor.
-        for (auto i = kFirstProbeIndex; i < kMaxProbeIndex; ++i) {
-            SPDLOG_INFO(" Examining index {}", i);
-
-            const auto func = vtable[i];
-
-            if (func == nullptr) {
-                SPDLOG_INFO(" Encountered null function pointer at index {}, ending probe", i);
-                break;
+            if (vtable_module) {
+                SPDLOG_INFO(" Vtable: {:x} (rel {:x})", (uintptr_t)vtable, (uintptr_t)vtable - (uintptr_t)*vtable_module);
+            } else {
+                SPDLOG_INFO(" Vtable: {:x} (could not detect module)", (uintptr_t)vtable);
             }
 
-            if (IsBadReadPtr(func, 1)) {
-                SPDLOG_WARN(" Encountered bad function pointer at index {}, skipping", i);
-                continue;
+            // UE5.7 RHI PDBs show FRHITexture::GetNativeResource at index 7.
+            // Keep probing strict to avoid invoking unrelated virtuals that may mutate engine state.
+            constexpr std::array<size_t, 1> kPreferredIndices{7};
+            for (const auto idx : kPreferredIndices) {
+                const auto candidate = call_get_native_candidate(idx);
+                if (classify_native_resource(candidate)) {
+                    SPDLOG_INFO(" Using FRHITexture::GetNativeResource index {}", idx);
+                    return idx;
+                }
             }
 
-            // Pass in dummy data in-case the function has an out parameter so we don't crash.
-            uint8_t filler_data[0x100]{};
-            void* potential_resource = nullptr;
+            std::unordered_set<uintptr_t> seen_vtables{};
+            constexpr std::array<size_t, 1> kProbeIndices{7};
 
-            try {
-                potential_resource = func(tex, &filler_data);
-            } catch (...) {
-                SPDLOG_WARN(" Encountered exception when calling function at index {}, skipping", i);
-                continue;
-            }
+            for (const auto i : kProbeIndices) {
+                const auto potential_resource = call_get_native_candidate(i);
 
-            if (potential_resource == nullptr || IsBadReadPtr(potential_resource, sizeof(void*))) {
-                continue;
-            }
-
-            const auto potential_vtable = *(void**)potential_resource;
-
-            if (potential_vtable == nullptr || IsBadReadPtr(potential_vtable, sizeof(void*))) {
-                continue;
-            }
-
-            if (seen_vtables.contains((uintptr_t)potential_vtable)) {
-                continue;
-            }
-
-            seen_vtables.insert((uintptr_t)potential_vtable);
-
-            if (potential_vtable == vtable) {
-                SPDLOG_INFO(" Index {} returned a pointer with the same vtable as FRHITexture", i);
-                continue;
-            }
-
-            const auto module_within = utility::get_module_within(potential_vtable);
-
-            if (!module_within) {
-                continue;
-            }
-
-            const auto module_path = utility::get_module_path(*module_within);
-
-            if (!module_path) {
-                continue;
-            }
-
-            auto module_path_lower = std::string(*module_path);
-            std::transform(module_path_lower.begin(), module_path_lower.end(), module_path_lower.begin(), ::tolower);
-
-            SPDLOG_INFO(" Function at {} returned a pointer with a vtable in {}", i, *module_path);
-            SPDLOG_INFO(" vtable: {:x} (rel {:x})", (uintptr_t)potential_vtable, (uintptr_t)potential_vtable - (uintptr_t)*module_within);
-
-            // Standard path for semi-newer UE versions.
-            if (is_vtable_d3d(module_path_lower)) {
-                SPDLOG_INFO(" Found vtable index {} for FRHITexture::GetNativeResource", i);
-                return (size_t)i;
-            }
-
-            const auto returned_object = potential_resource;
-
-            // Older UE versions can wrap the native resource. Scan wrapper fields for a D3D vtable.
-            for (uintptr_t offset = sizeof(void*); offset <= kMaxWrapperScanOffset; offset += sizeof(void*)) {
-                const auto wrapped_resource = *(void**)((uintptr_t)returned_object + offset);
-
-                if (wrapped_resource == nullptr || IsBadReadPtr(wrapped_resource, sizeof(void*))) {
+                if (potential_resource == nullptr || IsBadReadPtr(potential_resource, sizeof(void*))) {
                     continue;
                 }
 
-                const auto wrapped_vtable = *(void***)wrapped_resource;
-
-                if (wrapped_vtable == nullptr || IsBadReadPtr(wrapped_vtable, sizeof(void*))) {
+                void* potential_vtable{};
+                if (!try_read_ptr_nothrow((uintptr_t)potential_resource, potential_vtable) ||
+                    potential_vtable == nullptr ||
+                    IsBadReadPtr(potential_vtable, sizeof(void*)))
+                {
                     continue;
                 }
 
-                const auto wrapped_module = utility::get_module_within(wrapped_vtable);
-
-                if (!wrapped_module) {
+                if (seen_vtables.contains((uintptr_t)potential_vtable)) {
                     continue;
                 }
 
-                const auto wrapped_module_path = utility::get_module_path(*wrapped_module);
+                seen_vtables.insert((uintptr_t)potential_vtable);
 
-                if (!wrapped_module_path) {
-                    continue;
-                }
-
-                auto wrapped_module_path_lower = std::string(*wrapped_module_path);
-                std::transform(wrapped_module_path_lower.begin(), wrapped_module_path_lower.end(), wrapped_module_path_lower.begin(), ::tolower);
-
-                SPDLOG_INFO(" Offset {} contains a pointer to a vtable in {}", offset, *wrapped_module_path);
-                SPDLOG_INFO(" vtable: {:x} (rel {:x})", (uintptr_t)wrapped_vtable, (uintptr_t)wrapped_vtable - (uintptr_t)*wrapped_module);
-
-                if (is_vtable_d3d(wrapped_module_path_lower)) {
+                if (classify_native_resource(potential_resource)) {
                     SPDLOG_INFO(" Found vtable index {} for FRHITexture::GetNativeResource", i);
-                    SPDLOG_INFO(" Wrapper offset to native resource: {}", offset);
-                    offset_to_resource = offset;
-                    return (size_t)i;
+                    return i;
                 }
             }
+        } catch (...) {
+            // keep this path non-fatal, callers may pass temporary invalid objects while scanning
         }
 
-        SPDLOG_ERROR("Failed to find vtable index for FRHITexture::GetNativeResource");
+        SPDLOG_WARN("Failed to find vtable index for FRHITexture::GetNativeResource");
         return std::nullopt;
     };
 
-    if (!vtable_index) {
-        vtable_index = resolve_vtable_index(this);
-
-        if (!vtable_index) {
+    auto it = resolved_index_by_vtable.find(vtable_addr);
+    if (it == resolved_index_by_vtable.end()) {
+        const auto resolved = resolve_vtable_index(this);
+        if (!resolved) {
             return nullptr;
         }
+
+        it = resolved_index_by_vtable.emplace(vtable_addr, *resolved).first;
     }
 
-    const auto vtable = *(void* (***)(const FRHITexture*))this;
+    void* result = call_get_native_candidate(it->second);
+    if (result == nullptr) {
+        // Per-vtable re-probe once if a previously working slot no longer works.
+        resolved_index_by_vtable.erase(it);
+        const auto resolved = resolve_vtable_index(this);
+        if (!resolved) {
+            return nullptr;
+        }
 
-    if (vtable == nullptr || IsBadReadPtr(vtable, sizeof(void*) * (*vtable_index + 1))) {
-        SPDLOG_WARN("FRHITexture vtable became invalid; will retry GetNativeResource index resolution");
-        vtable_index.reset();
-        return nullptr;
-    }
-
-    const auto func = vtable[*vtable_index];
-
-    if (func == nullptr || IsBadReadPtr(func, 1)) {
-        SPDLOG_WARN("FRHITexture::GetNativeResource function pointer at index {} is invalid; will retry", *vtable_index);
-        vtable_index.reset();
-        return nullptr;
-    }
-
-    void* result = nullptr;
-
-    try {
-        result = func(this);
-    } catch (...) {
-        SPDLOG_WARN("FRHITexture::GetNativeResource call at index {} threw; resetting cached index", *vtable_index);
-        vtable_index.reset();
-        return nullptr;
+        resolved_index_by_vtable[vtable_addr] = *resolved;
+        result = call_get_native_candidate(*resolved);
     }
 
     if (result == nullptr || IsBadReadPtr(result, sizeof(void*))) {

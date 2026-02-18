@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <optional>
 
 #include <spdlog/spdlog.h>
 
@@ -12,10 +13,20 @@
 
 namespace sdk {
 IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* known_tex) {
-    auto resolve_offset = [this](FRHITexture2D* known_tex) -> uint32_t {
+    auto try_read_uintptr_nothrow = [](uintptr_t address, uintptr_t& out) noexcept {
+        __try {
+            out = *(uintptr_t*)address;
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            out = 0;
+            return false;
+        }
+    };
+
+    auto resolve_offset = [this, &try_read_uintptr_nothrow](FRHITexture2D* known_tex) -> std::optional<uint32_t> {
         // cannot bruteforce!
         if (known_tex == nullptr) {
-            return 0;
+            return std::nullopt;
         }
 
         SPDLOG_INFO("Searching for FViewportInfo::GetRenderTargetProvider offset...");
@@ -23,21 +34,33 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
         for (auto i = 0; i < 0x500; i += sizeof(void*)) {
             SPDLOG_INFO(" Examining offset 0x{:x}", i);
 
-            const auto ptr = *(uintptr_t*)((uintptr_t)this + i);
+            uintptr_t ptr{};
+            if (!try_read_uintptr_nothrow((uintptr_t)this + i, ptr)) {
+                SPDLOG_INFO("  Failed to read pointer at offset 0x{:x}", i);
+                continue;
+            }
 
             if (ptr == 0 || IsBadReadPtr((void*)ptr, sizeof(void*))) {
                 SPDLOG_INFO("  Invalid pointer at offset 0x{:x}", i);
                 continue;
             }
 
-            const auto vtable = *(uintptr_t*)ptr;
+            uintptr_t vtable{};
+            if (!try_read_uintptr_nothrow(ptr, vtable)) {
+                SPDLOG_INFO("  Failed to read vtable at offset 0x{:x}", i);
+                continue;
+            }
 
             if (vtable == 0 || IsBadReadPtr((void*)vtable, sizeof(void*))) {
                 SPDLOG_INFO("  Invalid vtable at offset 0x{:x}", i);
                 continue;
             }
 
-            const auto first_func = *(uintptr_t*)vtable;
+            uintptr_t first_func{};
+            if (!try_read_uintptr_nothrow(vtable, first_func)) {
+                SPDLOG_INFO("  Failed to read first function at offset 0x{:x}", i);
+                continue;
+            }
 
             if (first_func == 0 || IsBadReadPtr((void*)first_func, sizeof(void*))) {
                 SPDLOG_INFO("  Invalid first function at offset 0x{:x}", i);
@@ -92,7 +115,7 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
                     FSlateResource::resource_offset = *result - (uintptr_t)resource;
                     SPDLOG_INFO("  Found FViewportInfo::GetRenderTargetProvider offset: 0x{:x}", i);
                     SPDLOG_INFO("  Found FSlateResource::Resource offset: 0x{:x}", FSlateResource::resource_offset);
-                    return i;
+                    return (uint32_t)i;
                 }
             } else {
                 SPDLOG_INFO("  Invalid return value at offset 0x{:x} ({:x})", i, rax);
@@ -100,23 +123,22 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
         }
         
         SPDLOG_INFO("Failed to find FViewportInfo::GetRenderTargetProvider offset!");
-
-        return 0x0; // PLACEHOLDER
+        return std::nullopt;
     };
 
-    static uint32_t offset = resolve_offset(known_tex);
+    static std::optional<uint32_t> offset = resolve_offset(known_tex);
 
-    // Keep trying to resolve it until we get a valid offset.
-    if (offset == 0) {
+    // Keep trying until we resolve a valid offset. Note that 0x0 is valid on UE5.7.
+    if (!offset.has_value()) {
         offset = resolve_offset(known_tex);
 
-        if (offset == 0) {
+        if (!offset.has_value()) {
             SPDLOG_ERROR("Failed to resolve FViewportInfo::GetRenderTargetProvider offset!");
             return nullptr;
         }
     }
 
-    return *(IViewportRenderTargetProvider**)((uintptr_t)this + offset);
+    return *(IViewportRenderTargetProvider**)((uintptr_t)this + *offset);
 }
 
 FRHITexture2D*& FSlateResource::get_mutable_resource() {
