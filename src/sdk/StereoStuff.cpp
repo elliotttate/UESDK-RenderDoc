@@ -11,12 +11,27 @@
 
 #include "StereoStuff.hpp"
 
-// The first pointer returned that we run into
-// that has a vtable pointing into d3d11 or d3d12.dll
-// is GetNativeResource.
+// Resolve FRHITexture::GetNativeResource across UE5.7 variants.
+// Some games return a wrapper object and some keep the native resource at different vtable slots.
 void* FRHITexture::get_native_resource() const {
-    static std::optional<uintptr_t> offset_to_resource{};
     static std::unordered_map<uintptr_t, size_t> resolved_index_by_vtable{};
+    static std::unordered_map<uintptr_t, size_t> resolved_member_offset_by_vtable{};
+    static std::unordered_map<uintptr_t, std::optional<uintptr_t>> unwrap_offset_by_vtable{};
+    static std::unordered_map<uintptr_t, uint64_t> failed_probe_timestamp_by_vtable{};
+    static const bool tq2_guard = []() {
+        const auto module_path = utility::get_module_path(utility::get_executable());
+        if (!module_path.has_value() || module_path->empty()) {
+            return false;
+        }
+
+        auto lower_path = *module_path;
+        std::transform(lower_path.begin(), lower_path.end(), lower_path.begin(), [](unsigned char c) {
+            return (char)std::tolower(c);
+        });
+
+        return lower_path.find("tq2-win64-shipping.exe") != std::string::npos ||
+               lower_path.find("tq2_win64_shipping.exe") != std::string::npos;
+    }();
 
     auto try_read_ptr_nothrow = [](uintptr_t address, void*& out) noexcept {
         __try {
@@ -40,7 +55,9 @@ void* FRHITexture::get_native_resource() const {
             module_path_lower.ends_with("d3d11on12.dll");
     };
 
-    auto classify_native_resource = [&](void* potential_resource) -> bool {
+    auto classify_native_resource = [&](void* potential_resource, std::optional<uintptr_t>& out_unwrap_offset) -> bool {
+        out_unwrap_offset.reset();
+
         if (potential_resource == nullptr || IsBadReadPtr(potential_resource, sizeof(void*))) {
             return false;
         }
@@ -66,7 +83,7 @@ void* FRHITexture::get_native_resource() const {
             }
         }
 
-        // Some versions can wrap the native resource. Search nearby pointers for a D3D-backed object.
+        // Some versions wrap the native resource; scan wrapper fields for a D3D-backed object.
         constexpr uintptr_t kMaxWrapperScanOffset = 0x800;
 
         for (uintptr_t offset = sizeof(void*); offset <= kMaxWrapperScanOffset; offset += sizeof(void*)) {
@@ -105,12 +122,29 @@ void* FRHITexture::get_native_resource() const {
             std::transform(wrapped_module_path_lower.begin(), wrapped_module_path_lower.end(), wrapped_module_path_lower.begin(), ::tolower);
 
             if (is_vtable_d3d(wrapped_module_path_lower)) {
-                offset_to_resource = offset;
+                out_unwrap_offset = offset;
                 return true;
             }
         }
 
         return false;
+    };
+
+    auto apply_unwrap = [&](void* candidate, const std::optional<uintptr_t>& unwrap_offset) -> void* {
+        if (candidate == nullptr) {
+            return nullptr;
+        }
+
+        if (!unwrap_offset) {
+            return candidate;
+        }
+
+        const auto resource_ptr = (uintptr_t)candidate + *unwrap_offset;
+        if (IsBadReadPtr((void*)resource_ptr, sizeof(void*))) {
+            return nullptr;
+        }
+
+        return *(void**)resource_ptr;
     };
 
     const auto vtable = *(void* (***)(const FRHITexture*))this;
@@ -121,8 +155,7 @@ void* FRHITexture::get_native_resource() const {
 
     const auto vtable_addr = (uintptr_t)vtable;
 
-    // Invalid heap-like vtables are often from false-positive object picks during hook scanning.
-    // Never cache those globally.
+    // Ignore heap-like false positives.
     if (!utility::get_module_within(vtable).has_value()) {
         return nullptr;
     }
@@ -150,7 +183,25 @@ void* FRHITexture::get_native_resource() const {
         return result;
     };
 
-    auto resolve_vtable_index = [&](const FRHITexture* tex) -> std::optional<size_t> {
+    auto resolve_from_texture_members = [&](std::optional<uintptr_t>& out_unwrap_offset, size_t& out_member_offset) -> void* {
+        constexpr size_t kMaxTextureScanOffset = 0x180;
+
+        for (size_t offset = sizeof(void*); offset <= kMaxTextureScanOffset; offset += sizeof(void*)) {
+            void* candidate{};
+            if (!try_read_ptr_nothrow((uintptr_t)this + offset, candidate) || candidate == nullptr) {
+                continue;
+            }
+
+            if (classify_native_resource(candidate, out_unwrap_offset)) {
+                out_member_offset = offset;
+                return candidate;
+            }
+        }
+
+        return nullptr;
+    };
+
+    auto resolve_vtable_index = [&]() -> std::optional<size_t> {
         ZoneScopedN("FRHITexture::get_native_resource resolve_vtable_index");
         SPDLOG_INFO("Attempting to get vtable index for FRHITexture::GetNativeResource");
 
@@ -163,92 +214,147 @@ void* FRHITexture::get_native_resource() const {
                 SPDLOG_INFO(" Vtable: {:x} (could not detect module)", (uintptr_t)vtable);
             }
 
-            // UE5.7 RHI PDBs show FRHITexture::GetNativeResource at index 7.
-            // Keep probing strict to avoid invoking unrelated virtuals that may mutate engine state.
-            constexpr std::array<size_t, 1> kPreferredIndices{7};
-            for (const auto idx : kPreferredIndices) {
-                const auto candidate = call_get_native_candidate(idx);
-                if (classify_native_resource(candidate)) {
-                    SPDLOG_INFO(" Using FRHITexture::GetNativeResource index {}", idx);
-                    return idx;
+            // TQ2 is unstable when aggressively probing virtual slots; stay conservative there.
+            if (tq2_guard) {
+                constexpr std::array<size_t, 1> kConservativeIndices{7};
+                for (const auto idx : kConservativeIndices) {
+                    const auto candidate = call_get_native_candidate(idx);
+                    std::optional<uintptr_t> unwrap_offset{};
+
+                    if (classify_native_resource(candidate, unwrap_offset)) {
+                        unwrap_offset_by_vtable[vtable_addr] = unwrap_offset;
+                        SPDLOG_INFO(" Using FRHITexture::GetNativeResource index {}", idx);
+                        return idx;
+                    }
                 }
-            }
+            } else {
+                constexpr std::array<size_t, 10> kPreferredIndices{7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+                for (const auto idx : kPreferredIndices) {
+                    const auto candidate = call_get_native_candidate(idx);
+                    std::optional<uintptr_t> unwrap_offset{};
 
-            std::unordered_set<uintptr_t> seen_vtables{};
-            constexpr std::array<size_t, 1> kProbeIndices{7};
-
-            for (const auto i : kProbeIndices) {
-                const auto potential_resource = call_get_native_candidate(i);
-
-                if (potential_resource == nullptr || IsBadReadPtr(potential_resource, sizeof(void*))) {
-                    continue;
-                }
-
-                void* potential_vtable{};
-                if (!try_read_ptr_nothrow((uintptr_t)potential_resource, potential_vtable) ||
-                    potential_vtable == nullptr ||
-                    IsBadReadPtr(potential_vtable, sizeof(void*)))
-                {
-                    continue;
-                }
-
-                if (seen_vtables.contains((uintptr_t)potential_vtable)) {
-                    continue;
-                }
-
-                seen_vtables.insert((uintptr_t)potential_vtable);
-
-                if (classify_native_resource(potential_resource)) {
-                    SPDLOG_INFO(" Found vtable index {} for FRHITexture::GetNativeResource", i);
-                    return i;
+                    if (classify_native_resource(candidate, unwrap_offset)) {
+                        unwrap_offset_by_vtable[vtable_addr] = unwrap_offset;
+                        SPDLOG_INFO(" Using FRHITexture::GetNativeResource index {}", idx);
+                        return idx;
+                    }
                 }
             }
         } catch (...) {
-            // keep this path non-fatal, callers may pass temporary invalid objects while scanning
+            // keep this path non-fatal
         }
 
         SPDLOG_WARN("Failed to find vtable index for FRHITexture::GetNativeResource");
         return std::nullopt;
     };
 
-    auto it = resolved_index_by_vtable.find(vtable_addr);
-    if (it == resolved_index_by_vtable.end()) {
-        const auto resolved = resolve_vtable_index(this);
-        if (!resolved) {
+    auto resolve_member_offset = [&]() -> void* {
+        std::optional<uintptr_t> unwrap_offset{};
+        size_t member_offset{};
+        const auto candidate = resolve_from_texture_members(unwrap_offset, member_offset);
+
+        if (candidate == nullptr) {
             return nullptr;
         }
 
-        it = resolved_index_by_vtable.emplace(vtable_addr, *resolved).first;
-    }
+        resolved_member_offset_by_vtable[vtable_addr] = member_offset;
+        unwrap_offset_by_vtable[vtable_addr] = unwrap_offset;
+        SPDLOG_INFO(" Found FRHITexture native resource through member offset 0x{:x}", member_offset);
+        return apply_unwrap(candidate, unwrap_offset);
+    };
 
-    void* result = call_get_native_candidate(it->second);
-    if (result == nullptr) {
-        // Per-vtable re-probe once if a previously working slot no longer works.
-        resolved_index_by_vtable.erase(it);
-        const auto resolved = resolve_vtable_index(this);
-        if (!resolved) {
-            return nullptr;
+    // First try cached member offset path (fast and avoids vfunc probing).
+    if (const auto member_it = resolved_member_offset_by_vtable.find(vtable_addr); member_it != resolved_member_offset_by_vtable.end()) {
+        void* candidate{};
+        if (try_read_ptr_nothrow((uintptr_t)this + member_it->second, candidate)) {
+            std::optional<uintptr_t> unwrap_offset{};
+            if (classify_native_resource(candidate, unwrap_offset)) {
+                unwrap_offset_by_vtable[vtable_addr] = unwrap_offset;
+                return apply_unwrap(candidate, unwrap_offset);
+            }
         }
 
-        resolved_index_by_vtable[vtable_addr] = *resolved;
-        result = call_get_native_candidate(*resolved);
+        resolved_member_offset_by_vtable.erase(member_it);
+        unwrap_offset_by_vtable.erase(vtable_addr);
     }
 
-    if (result == nullptr || IsBadReadPtr(result, sizeof(void*))) {
+    // TQ2: avoid vtable-slot probing entirely. That probing can call the wrong virtuals on
+    // transient objects and trip pure-virtual/material-destruction fatal paths.
+    if (tq2_guard) {
+        resolved_index_by_vtable.erase(vtable_addr);
+
+        // Throttle failed probes; this can be called very frequently from the render thread.
+        constexpr uint64_t kRetryIntervalMs = 2000;
+        const auto now_ms = GetTickCount64();
+        if (const auto failed_it = failed_probe_timestamp_by_vtable.find(vtable_addr); failed_it != failed_probe_timestamp_by_vtable.end()) {
+            if (now_ms - failed_it->second < kRetryIntervalMs) {
+                return nullptr;
+            }
+        }
+
+        if (auto resolved_resource = resolve_member_offset(); resolved_resource != nullptr) {
+            failed_probe_timestamp_by_vtable.erase(vtable_addr);
+            return resolved_resource;
+        }
+
+        failed_probe_timestamp_by_vtable[vtable_addr] = now_ms;
         return nullptr;
     }
 
-    if (offset_to_resource) {
-        const auto resource_ptr = (uintptr_t)result + *offset_to_resource;
+    // Then try cached vtable-index path.
+    if (auto index_it = resolved_index_by_vtable.find(vtable_addr); index_it != resolved_index_by_vtable.end()) {
+        const auto candidate = call_get_native_candidate(index_it->second);
+        std::optional<uintptr_t> unwrap_offset{};
 
-        if (IsBadReadPtr((void*)resource_ptr, sizeof(void*))) {
+        if (classify_native_resource(candidate, unwrap_offset)) {
+            unwrap_offset_by_vtable[vtable_addr] = unwrap_offset;
+            return apply_unwrap(candidate, unwrap_offset);
+        }
+
+        resolved_index_by_vtable.erase(index_it);
+        unwrap_offset_by_vtable.erase(vtable_addr);
+    }
+
+    // Throttle failed probes; this can be called very frequently from the render thread.
+    constexpr uint64_t kRetryIntervalMs = 2000;
+    const auto now_ms = GetTickCount64();
+    if (const auto failed_it = failed_probe_timestamp_by_vtable.find(vtable_addr); failed_it != failed_probe_timestamp_by_vtable.end()) {
+        if (now_ms - failed_it->second < kRetryIntervalMs) {
+            return nullptr;
+        }
+    }
+
+    // Prefer index resolution first; if it fails, fallback to scanning object members.
+    if (const auto resolved_index = resolve_vtable_index(); resolved_index.has_value()) {
+        failed_probe_timestamp_by_vtable.erase(vtable_addr);
+        resolved_index_by_vtable[vtable_addr] = *resolved_index;
+
+        const auto candidate = call_get_native_candidate(*resolved_index);
+        std::optional<uintptr_t> unwrap_offset{};
+        if (!classify_native_resource(candidate, unwrap_offset)) {
             return nullptr;
         }
 
-        return *(void**)resource_ptr;
+        unwrap_offset_by_vtable[vtable_addr] = unwrap_offset;
+        return apply_unwrap(candidate, unwrap_offset);
     }
 
-    return result;
+    // Member scanning is read-only and avoids extra virtual calls; keep it enabled for TQ2.
+    if (auto resolved_resource = resolve_member_offset(); resolved_resource != nullptr) {
+        if (tq2_guard) {
+            static bool s_logged_tq2_member_fallback{};
+            if (!s_logged_tq2_member_fallback) {
+                s_logged_tq2_member_fallback = true;
+                SPDLOG_INFO("TQ2: FRHITexture native resource resolved via member-offset fallback");
+            }
+        }
+
+        failed_probe_timestamp_by_vtable.erase(vtable_addr);
+        return resolved_resource;
+    }
+
+    failed_probe_timestamp_by_vtable[vtable_addr] = now_ms;
+    return nullptr;
 }
 
 void FRHITexture2D::set_vtable(void* vtable) {

@@ -70,6 +70,24 @@ namespace detail {
 std::optional<uintptr_t> s_init_name_pool{};
 std::optional<uintptr_t> s_name_pool{};
 
+bool safe_call_to_string(FName::ToStringFn fn, const FName* self, TArray<wchar_t>* out) {
+#if defined(_MSC_VER)
+    __try {
+        fn(self, out);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+#else
+    try {
+        fn(self, out);
+        return true;
+    } catch (...) {
+        return false;
+    }
+#endif
+}
+
 std::optional<FName::ConstructorFn> get_constructor_from_candidate(std::wstring_view module_candidate, std::wstring_view str_candidate) try {
     ZoneScopedN("sdk::detail::get_constructor_from_candidate");
     SPDLOG_INFO("FName::get_constructor_from_candidate: str_candidate={}", utility::narrow(str_candidate.data()));
@@ -612,11 +630,16 @@ std::wstring FName::to_string() const {
         }
     } else {
         // The usual non-inlined version
-        fn(this, &buffer);
+        if (!detail::safe_call_to_string(fn, this, &buffer)) {
+            return std::wstring{};
+        }
     }
 
-    if (buffer.data != nullptr && buffer.count > 0) {
-        return buffer.data;
+    if (buffer.data != nullptr && buffer.count > 0 && buffer.count <= 0x4000) {
+        const auto size = static_cast<size_t>(buffer.count) * sizeof(wchar_t);
+        if (!IsBadReadPtr((void*)buffer.data, size)) {
+            return std::wstring{buffer.data, buffer.data + buffer.count};
+        }
     }
 
     return std::wstring{};
