@@ -1,8 +1,33 @@
+#include <Windows.h>
+#include <algorithm>
+#include <cwctype>
+#include <string>
+
 #include <spdlog/spdlog.h>
 
 #include "StereoStuff.hpp"
 
 #include "FTexture.hpp"
+
+namespace {
+bool is_shf_executable() {
+    static const bool cached = []() {
+        wchar_t module_path[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, module_path, MAX_PATH) == 0) {
+            return false;
+        }
+
+        std::wstring lowered{module_path};
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](wchar_t c) {
+            return (wchar_t)towlower(c);
+        });
+
+        return lowered.find(L"shf-win64-shipping.exe") != std::wstring::npos;
+    }();
+
+    return cached;
+}
+}
 
 namespace sdk {
 bool FTexture::update_rhi_resource_offset_texture2d(FTexture* tex) {
@@ -38,6 +63,12 @@ bool FTexture::update_rhi_resource_offset_texture2d(FTexture* tex) {
         }
 
         if (candidate_vtable == vtable) {
+            if (is_shf_executable() && j < 0x40) {
+                // SHf false positives often appear as tiny offsets into wrapper
+                // structs (for example +0x10) and are not real TextureRHI fields.
+                continue;
+            }
+
             SPDLOG_INFO("Found FTexture::TextureRHI offset: {:x}", j);
             s_rhi_resource_offset = j;
             return true;

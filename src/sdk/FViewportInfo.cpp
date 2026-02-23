@@ -216,14 +216,6 @@ bool try_read_u64(uintptr_t address, uintptr_t& out_value) {
     }
 }
 
-bool try_has_native_resource(FRHITexture2D* texture) {
-    __try {
-        return texture != nullptr && texture->get_native_resource() != nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 bool is_viable_rhi_texture(uintptr_t ptr) {
     if (ptr == 0 || IsBadReadPtr((void*)ptr, sizeof(void*))) {
         return false;
@@ -231,45 +223,9 @@ bool is_viable_rhi_texture(uintptr_t ptr) {
 
     const auto probable_rhi_object = is_probable_rhi_object(ptr);
 
-    if (!is_shf_executable()) {
-        return probable_rhi_object;
-    }
-
-    // SHf needs a stricter gate here. A handful of low-offset members can look
-    // like FRHI objects but are not safe to treat as the viewport render target.
-    // Only accept candidates that successfully expose a native D3D resource.
-
-    struct ViabilityCacheEntry {
-        bool valid{};
-        uint64_t timestamp_ms{};
-    };
-
-    static std::mutex s_cache_mutex{};
-    static std::unordered_map<uintptr_t, ViabilityCacheEntry> s_cache{};
-    static constexpr uint64_t cache_ttl_ms = 500;
-    const auto now_ms = GetTickCount64();
-
-    {
-        std::scoped_lock lock{s_cache_mutex};
-        if (const auto it = s_cache.find(ptr); it != s_cache.end()) {
-            // SHf can return nullptr native resources during startup while the
-            // object itself is still the right target; avoid permanently
-            // poisoning cache entries.
-            if (now_ms >= it->second.timestamp_ms &&
-                (now_ms - it->second.timestamp_ms) <= cache_ttl_ms) {
-                return it->second.valid;
-            }
-        }
-    }
-
-    const bool valid = probable_rhi_object && try_has_native_resource((FRHITexture2D*)ptr);
-
-    {
-        std::scoped_lock lock{s_cache_mutex};
-        s_cache[ptr] = ViabilityCacheEntry{valid, now_ms};
-    }
-
-    return valid;
+    // SHf can hit heap-corruption paths when repeatedly probing native resources
+    // on speculative pointers during startup. Keep the viability gate structural.
+    return probable_rhi_object;
 }
 
 FRHITexture2D* try_resolve_texture_pointer(uintptr_t value) {

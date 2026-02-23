@@ -48,9 +48,11 @@ bool is_shf_viable_texture_resource_ptr(void* candidate);
 void* sanitize_shf_texture_resource_candidate(void* candidate, const char* source);
 bool has_plausible_rhi_header(void* candidate);
 bool has_plausible_texture_vtable(void* candidate);
+bool is_executable_or_rhi_code_ptr(void* fn_ptr);
 void* resolve_d3d_resource_candidate(void* candidate);
 void* scan_object_for_d3d_resource(void* object, uintptr_t max_scan);
 void* try_shf_native_resource_fallback(const FRHITexture* texture);
+void* try_shf_native_resource_vtable_slot(const FRHITexture* texture, size_t index, const char* source);
 
 std::mutex g_native_resource_mutex{};
 std::unordered_map<uintptr_t, NativeResourceSelection> g_native_resource_cache{};
@@ -63,10 +65,10 @@ std::mutex g_shf_native_fallback_cache_mutex{};
 std::unordered_map<uintptr_t, void*> g_shf_native_fallback_cache{};
 thread_local uint32_t g_native_resource_recursion_depth{};
 // SHf crashes or stalls when probing arbitrary FRHITexture vtable slots.
-// Keep probing conservative and prefer the slot observed in SHf traces.
+// Keep probing conservative and stay near the slots observed in SHf traces.
 constexpr size_t kShfPreferredNativeResourceIndex = 14;
-constexpr std::array<size_t, 1> kShfNativeResourceProbeOrder{
-    kShfPreferredNativeResourceIndex
+constexpr std::array<size_t, 18> kShfNativeResourceProbeOrder{
+    14, 13, 15, 12, 16, 11, 17, 10, 18, 9, 19, 8, 20, 7, 21, 6, 22, 5
 };
 
 bool is_shf_executable() {
@@ -83,6 +85,26 @@ bool is_shf_executable() {
     }();
 
     return cached;
+}
+
+bool is_tq2_executable() {
+    static const bool cached = []() {
+        const auto path = utility::get_module_path(utility::get_executable());
+
+        if (!path) {
+            return false;
+        }
+
+        auto lowered = *path;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), ::tolower);
+        return lowered.find("tq2-win64-shipping.exe") != std::string::npos;
+    }();
+
+    return cached;
+}
+
+bool should_skip_wrapper_vfunc_probe() {
+    return is_shf_executable() || is_tq2_executable();
 }
 
 std::optional<uintptr_t> get_dynamic_rhi_module_base() {
@@ -309,7 +331,14 @@ bool is_d3d12_viable_texture_resource_ptr(void* candidate) {
     return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
         desc.Width > 0 &&
         desc.Height > 0 &&
+        desc.Width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
+        desc.Height <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
         desc.DepthOrArraySize >= 1 &&
+        desc.DepthOrArraySize <= 16 &&
+        desc.MipLevels > 0 &&
+        desc.MipLevels <= 16 &&
+        desc.SampleDesc.Count == 1 &&
+        desc.Format != DXGI_FORMAT_UNKNOWN &&
         (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
 }
 
@@ -339,10 +368,15 @@ void* sanitize_shf_texture_resource_candidate(void* candidate, const char* sourc
         D3D12_RESOURCE_DESC desc{};
         if (try_get_d3d12_resource_desc(candidate, desc)) {
             SPDLOG_INFO(
-                "SHf: ignoring non-viable D3D12 native resource candidate from {} (dim={}, array={}, flags=0x{:x})",
+                "SHf: ignoring non-viable D3D12 native resource candidate from {} (dim={}, w={}, h={}, array={}, mips={}, sample={}, fmt={}, flags=0x{:x})",
                 source != nullptr ? source : "unknown",
                 (uint32_t)desc.Dimension,
+                desc.Width,
+                desc.Height,
                 desc.DepthOrArraySize,
+                desc.MipLevels,
+                desc.SampleDesc.Count,
+                (uint32_t)desc.Format,
                 (uint32_t)desc.Flags
             );
         } else {
@@ -470,6 +504,28 @@ bool has_plausible_texture_vtable(void* candidate) {
     return is_d3d_module(module_path_lower);
 }
 
+bool is_executable_or_rhi_code_ptr(void* fn_ptr) {
+    if (fn_ptr == nullptr || IsBadReadPtr(fn_ptr, 1)) {
+        return false;
+    }
+
+    const auto module_within = utility::get_module_within(fn_ptr);
+    if (!module_within) {
+        return false;
+    }
+
+    const auto module_base = reinterpret_cast<uintptr_t>(*module_within);
+    if (module_base == reinterpret_cast<uintptr_t>(utility::get_executable())) {
+        return true;
+    }
+
+    if (const auto rhi_module = get_dynamic_rhi_module_base(); rhi_module && module_base == *rhi_module) {
+        return true;
+    }
+
+    return false;
+}
+
 void* scan_object_for_d3d_resource(void* object, uintptr_t max_scan) {
     if (object == nullptr || max_scan < sizeof(void*) || IsBadReadPtr(object, sizeof(void*))) {
         return nullptr;
@@ -509,6 +565,12 @@ std::optional<uintptr_t> find_d3d_resource_offset(void* returned_object) {
     }
 
     for (uintptr_t offset = sizeof(void*); offset <= kMaxWrapperScan; offset += sizeof(void*)) {
+        if (is_shf_executable() && offset < 0x40) {
+            // SHf frequently exposes non-resource wrappers with tiny member offsets
+            // (0x10/0x20/0x30). Treat those as unsafe false positives.
+            continue;
+        }
+
         void* potential_resource = nullptr;
         if (!try_read_ptr(reinterpret_cast<uint8_t*>(returned_object) + offset, &potential_resource)) {
             continue;
@@ -542,12 +604,20 @@ void* safe_call_resource_accessor(void* object, size_t vtable_index) {
         return nullptr;
     }
 
-    if (is_shf_executable()) {
-        // SHf can expose non-texture wrappers with pure-virtual entries in these
-        // slots. Calling through them aborts the process (not catchable via SEH).
+    if (!is_executable_or_rhi_code_ptr((void*)fn)) {
+        return nullptr;
+    }
+
+    if (should_skip_wrapper_vfunc_probe()) {
+        // SHf/TQ2 can expose non-texture wrappers with pure-virtual entries in
+        // these slots. Calling through them aborts the process (not catchable via SEH).
         static std::atomic<bool> s_logged_skip{false};
         if (!s_logged_skip.exchange(true)) {
-            SPDLOG_INFO("SHf: skipping unsafe wrapper vfunc probing for native-resource fallback.");
+            if (is_shf_executable()) {
+                SPDLOG_INFO("SHf: skipping unsafe wrapper vfunc probing for native-resource fallback.");
+            } else {
+                SPDLOG_INFO("TQ2: skipping unsafe wrapper vfunc probing for native-resource fallback.");
+            }
         }
         return nullptr;
     }
@@ -667,14 +737,57 @@ void* find_d3d_resource_ptr_in_buffer(void* buffer, size_t size) {
     return nullptr;
 }
 
+void* try_shf_native_resource_vtable_slot(const FRHITexture* texture, size_t index, const char* source) {
+    if (texture == nullptr || IsBadReadPtr(texture, sizeof(void*))) {
+        return nullptr;
+    }
+
+    void* vtable_raw = nullptr;
+    if (!try_read_ptr(texture, &vtable_raw) || vtable_raw == nullptr) {
+        return nullptr;
+    }
+
+    auto* vtable = reinterpret_cast<GetNativeResourceFn*>(vtable_raw);
+    if (IsBadReadPtr(vtable, (index + 1) * sizeof(void*))) {
+        return nullptr;
+    }
+
+    const auto fn = vtable[index];
+    if (fn == nullptr || !is_executable_or_rhi_code_ptr((void*)fn)) {
+        return nullptr;
+    }
+
+    alignas(void*) uint8_t out_storage[0x60]{};
+    bool had_exception = false;
+
+    void* result = safe_get_native_resource(fn, texture, out_storage, &had_exception);
+    if (had_exception) {
+        return nullptr;
+    }
+
+    result = normalize_native_resource_result(result, out_storage, sizeof(out_storage));
+
+    if (result == nullptr) {
+        result = read_out_param_value(out_storage, sizeof(out_storage));
+    }
+
+    if (result == nullptr) {
+        result = find_d3d_resource_ptr_in_buffer(out_storage, sizeof(out_storage));
+    }
+
+    return sanitize_shf_texture_resource_candidate(result, source);
+}
+
 void* try_shf_native_resource_fallback(const FRHITexture* texture) {
     if (!is_shf_executable() || texture == nullptr) {
         return nullptr;
     }
 
     static std::atomic<bool> s_logged_direct_fallback{false};
+    static std::atomic<bool> s_logged_vfunc_path{false};
     static std::atomic<uint32_t> s_last_logged_ref_offset{0};
     static std::atomic<bool> s_logged_texture_object_scan{false};
+    static std::atomic<bool> s_logged_conservative_scan_mode{false};
 
     const auto texture_ptr = reinterpret_cast<uintptr_t>(texture);
     if (texture_ptr < 0x10000 || IsBadReadPtr((void*)texture_ptr, sizeof(void*))) {
@@ -690,6 +803,45 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
             }
 
             g_shf_native_fallback_cache.erase(it);
+        }
+    }
+
+    const auto cached_index = g_shf_native_resource_index.load();
+
+    if (cached_index > 0) {
+        if (void* resolved = try_shf_native_resource_vtable_slot(
+                texture,
+                cached_index,
+                "cached GetNativeResource vtable index");
+            resolved != nullptr) {
+            if (!s_logged_vfunc_path.exchange(true)) {
+                SPDLOG_INFO("SHf: resolved native resource via GetNativeResource vtable index {}", cached_index);
+            }
+
+            std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
+            g_shf_native_fallback_cache[texture_ptr] = resolved;
+            return resolved;
+        }
+    }
+
+    for (const auto probe_index : kShfNativeResourceProbeOrder) {
+        if (cached_index == probe_index) {
+            continue;
+        }
+
+        if (void* resolved = try_shf_native_resource_vtable_slot(
+                texture,
+                probe_index,
+                "preferred GetNativeResource vtable index");
+            resolved != nullptr) {
+            g_shf_native_resource_index.store((uint32_t)probe_index);
+            if (!s_logged_vfunc_path.exchange(true)) {
+                SPDLOG_INFO("SHf: resolved native resource via preferred GetNativeResource vtable index {}", probe_index);
+            }
+
+            std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
+            g_shf_native_fallback_cache[texture_ptr] = resolved;
+            return resolved;
         }
     }
 
@@ -756,96 +908,10 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
             g_shf_native_fallback_cache[texture_ptr] = resolved;
             return resolved;
         }
-
-        if (void* resolved = sanitize_shf_texture_resource_candidate(
-                scan_object_for_d3d_resource(candidate, 0x300),
-                "reference wrapper scan");
-            resolved != nullptr) {
-            g_shf_texture_reference_offset.store(offset);
-            if (s_last_logged_ref_offset.load() != offset) {
-                s_last_logged_ref_offset.store(offset);
-                SPDLOG_INFO("SHf: resolved native resource via wrapper scan at reference offset 0x{:x}", offset);
-            }
-
-            std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
-            g_shf_native_fallback_cache[texture_ptr] = resolved;
-            return resolved;
-        }
-
-        if (g_native_resource_recursion_depth < 4) {
-            if (void* resolved = sanitize_shf_texture_resource_candidate(
-                    ((const FRHITexture*)candidate)->get_native_resource(),
-                    "reference recursive");
-                resolved != nullptr) {
-                g_shf_texture_reference_offset.store(offset);
-                if (s_last_logged_ref_offset.load() != offset) {
-                    s_last_logged_ref_offset.store(offset);
-                    SPDLOG_INFO("SHf: resolved native resource via recursive reference offset 0x{:x}", offset);
-                }
-
-                std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
-                g_shf_native_fallback_cache[texture_ptr] = resolved;
-                return resolved;
-            }
-        }
     }
 
-    for (uintptr_t offset = 0x10; offset <= 0x180; offset += sizeof(void*)) {
-        if (texture_ptr > (std::numeric_limits<uintptr_t>::max)() - offset) {
-            break;
-        }
-
-        void* candidate = nullptr;
-        if (!try_read_ptr((void*)(texture_ptr + offset), &candidate) || candidate == nullptr || candidate == texture) {
-            continue;
-        }
-
-        if (void* resolved = sanitize_shf_texture_resource_candidate(
-                resolve_d3d_resource_candidate(candidate),
-                "extended reference");
-            resolved != nullptr) {
-            g_shf_texture_reference_offset.store((uint32_t)offset);
-            if (s_last_logged_ref_offset.load() != offset) {
-                s_last_logged_ref_offset.store((uint32_t)offset);
-                SPDLOG_INFO("SHf: resolved native resource via extended reference offset 0x{:x}", (uint32_t)offset);
-            }
-
-            std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
-            g_shf_native_fallback_cache[texture_ptr] = resolved;
-            return resolved;
-        }
-
-        if (void* resolved = sanitize_shf_texture_resource_candidate(
-                scan_object_for_d3d_resource(candidate, 0x300),
-                "extended wrapper scan");
-            resolved != nullptr) {
-            g_shf_texture_reference_offset.store((uint32_t)offset);
-            if (s_last_logged_ref_offset.load() != offset) {
-                s_last_logged_ref_offset.store((uint32_t)offset);
-                SPDLOG_INFO("SHf: resolved native resource via extended wrapper scan offset 0x{:x}", (uint32_t)offset);
-            }
-
-            std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
-            g_shf_native_fallback_cache[texture_ptr] = resolved;
-            return resolved;
-        }
-
-        if (g_native_resource_recursion_depth < 4 && has_plausible_texture_vtable(candidate)) {
-            if (void* resolved = sanitize_shf_texture_resource_candidate(
-                    ((const FRHITexture*)candidate)->get_native_resource(),
-                    "extended recursive");
-                resolved != nullptr) {
-                g_shf_texture_reference_offset.store((uint32_t)offset);
-                if (s_last_logged_ref_offset.load() != offset) {
-                    s_last_logged_ref_offset.store((uint32_t)offset);
-                    SPDLOG_INFO("SHf: resolved native resource via extended recursive offset 0x{:x}", (uint32_t)offset);
-                }
-
-                std::scoped_lock lock(g_shf_native_fallback_cache_mutex);
-                g_shf_native_fallback_cache[texture_ptr] = resolved;
-                return resolved;
-            }
-        }
+    if (!s_logged_conservative_scan_mode.exchange(true)) {
+        SPDLOG_INFO("SHf: native-resource fallback running in conservative mode (extended wrapper/recursive scans disabled)");
     }
 
     static std::atomic<uint64_t> s_last_fail_log_ms{0};
