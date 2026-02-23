@@ -533,7 +533,7 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
             }
 
             uintptr_t vtable{};
-            if (!try_read_uintptr_nothrow(ptr, vtable)) {
+            if (!try_read_u64(ptr, vtable)) {
                 SPDLOG_INFO("  Failed to read vtable at offset 0x{:x}", i);
                 continue;
             }
@@ -558,7 +558,7 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
         }
         
         SPDLOG_INFO("Failed to find FViewportInfo::GetRenderTargetProvider offset!");
-        return std::nullopt;
+        return 0;
     };
 
     if (g_rt_provider_offset == 0) {
