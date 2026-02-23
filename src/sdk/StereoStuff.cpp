@@ -926,9 +926,8 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
 }
 }
 
-// The first pointer returned that we run into
-// that has a vtable pointing into d3d11 or d3d12.dll
-// is GetNativeResource.
+// Resolve FRHITexture::GetNativeResource across UE5.7 variants.
+// Some games return a wrapper object and some keep the native resource at different vtable slots.
 void* FRHITexture::get_native_resource() const {
     ZoneScopedN("FRHITexture::get_native_resource");
 

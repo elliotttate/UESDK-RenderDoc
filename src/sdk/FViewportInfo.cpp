@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <optional>
 
 #include <algorithm>
 #include <array>
@@ -531,7 +532,11 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
                 continue;
             }
 
-            const auto vtable = *(uintptr_t*)ptr;
+            uintptr_t vtable{};
+            if (!try_read_uintptr_nothrow(ptr, vtable)) {
+                SPDLOG_INFO("  Failed to read vtable at offset 0x{:x}", i);
+                continue;
+            }
 
             if (vtable == 0 || IsBadReadPtr((void*)vtable, sizeof(void*))) {
                 continue;
@@ -547,14 +552,13 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
                     out_vfunc_index = vi;
                     SPDLOG_INFO("  Found FViewportInfo::GetRenderTargetProvider offset: 0x{:x} (vfunc index {})", i, vi);
                     SPDLOG_INFO("  Found FSlateResource::Resource offset: 0x{:x}", FSlateResource::resource_offset);
-                    return i;
+                    return (uint32_t)i;
                 }
             }
         }
         
         SPDLOG_INFO("Failed to find FViewportInfo::GetRenderTargetProvider offset!");
-
-        return 0x0; // PLACEHOLDER
+        return std::nullopt;
     };
 
     if (g_rt_provider_offset == 0) {

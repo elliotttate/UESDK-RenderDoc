@@ -416,7 +416,9 @@ FUObjectArray* FUObjectArray::get() try {
             // Make sure the GUObjectArray has a valid object count. It usually has at least thousands. Small counts are invalid.
             // This could change if we are trying to find the GUObjectArray right when the game starts.
             const auto potential_result = (FUObjectArray*)*displacement;
-            if (potential_result->get_object_count() <= 10) {
+            const auto potential_object_count = potential_result->get_object_count();
+
+            if (potential_object_count <= 10) {
                 SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to extremely small object count", *displacement);
                 return utility::ExhaustionResult::CONTINUE;
             }
@@ -497,23 +499,50 @@ FUObjectArray* FUObjectArray::get() try {
             s_item_flags_offset = candidate_object_offset == 0 ? sizeof(void*) : 0;
             SPDLOG_INFO("[FUObjectArray::get] FUObjectItem object offset: 0x{:x}", s_item_object_offset);
 
-            // Now verify
-            for (auto i = 0; i < potential_result->get_object_count(); ++i) try {
+            // Validate sampled entries instead of requiring every slot to contain a valid UObject.
+            // Newer builds can legitimately contain holes/invalid entries in the active range.
+            constexpr int32_t target_samples = 2048;
+            const int32_t sample_stride = potential_object_count > target_samples ? (potential_object_count / target_samples) : 1;
+            int32_t examined_samples = 0;
+            int32_t valid_samples = 0;
+
+            for (auto i = 0; i < potential_object_count && examined_samples < target_samples; i += sample_stride) try {
+                ++examined_samples;
                 const auto potential_obj = potential_result->get_object(i);
 
                 if (potential_obj == nullptr || IsBadReadPtr(potential_obj, sizeof(void*))) {
-                    SPDLOG_ERROR("[FUObjectArray::get] Failed to read potential object at index {} for {:x}, skipping", i, *displacement);
-                    return utility::ExhaustionResult::CONTINUE;
+                    continue;
                 }
 
                 const auto obj = potential_obj->get_object();
 
                 if (obj == nullptr || IsBadReadPtr(obj, sizeof(void*)) || ((uintptr_t)obj & 1) != 0) {
-                    SPDLOG_ERROR("[FUObjectArray::get] Failed to read potential UObject at index {} for {:x}, skipping", i, *displacement);
-                    return utility::ExhaustionResult::CONTINUE;
+                    continue;
+                }
+
+                const auto vtable = *(void***)obj;
+
+                if (vtable == nullptr || IsBadReadPtr(vtable, sizeof(void*)) || ((uintptr_t)vtable & 1) != 0) {
+                    continue;
+                }
+
+                if (*vtable == nullptr || IsBadReadPtr(*vtable, sizeof(void*))) {
+                    continue;
+                }
+
+                ++valid_samples;
+
+                // Stop early once we've seen enough plausible UObject entries.
+                if (valid_samples >= 64 && examined_samples >= 128) {
+                    break;
                 }
             } catch(...) {
-                SPDLOG_ERROR("[FUObjectArray::get] Failed to read potential object at index {} for {:x}, skipping (exception)", i, *displacement);
+                continue;
+            }
+
+            if (valid_samples < 16 || (valid_samples * 100) < examined_samples) {
+                SPDLOG_ERROR("[FUObjectArray::get] Candidate {:x} failed sampled UObject validation (valid {}, sampled {}, count {})",
+                    *displacement, valid_samples, examined_samples, potential_object_count);
                 return utility::ExhaustionResult::CONTINUE;
             }
 
