@@ -52,6 +52,7 @@ bool is_executable_or_rhi_code_ptr(void* fn_ptr);
 void* resolve_d3d_resource_candidate(void* candidate);
 void* scan_object_for_d3d_resource(void* object, uintptr_t max_scan);
 void* try_shf_native_resource_fallback(const FRHITexture* texture);
+void* try_tq2_native_resource_fallback(const FRHITexture* texture);
 void* try_shf_native_resource_vtable_slot(const FRHITexture* texture, size_t index, const char* source);
 
 std::mutex g_native_resource_mutex{};
@@ -63,6 +64,8 @@ std::atomic<bool> g_shf_logged_indirect_native_resource{false};
 std::atomic<uint32_t> g_shf_texture_reference_offset{0};
 std::mutex g_shf_native_fallback_cache_mutex{};
 std::unordered_map<uintptr_t, void*> g_shf_native_fallback_cache{};
+std::mutex g_tq2_native_fallback_cache_mutex{};
+std::unordered_map<uintptr_t, void*> g_tq2_native_fallback_cache{};
 thread_local uint32_t g_native_resource_recursion_depth{};
 // SHf crashes or stalls when probing arbitrary FRHITexture vtable slots.
 // Keep probing conservative and stay near the slots observed in SHf traces.
@@ -924,6 +927,105 @@ void* try_shf_native_resource_fallback(const FRHITexture* texture) {
 
     return nullptr;
 }
+
+void* try_tq2_native_resource_fallback(const FRHITexture* texture) {
+    if (!is_tq2_executable() || texture == nullptr) {
+        return nullptr;
+    }
+
+    static std::atomic<bool> s_logged_direct_fallback{false};
+    static std::atomic<bool> s_logged_field_scan{false};
+    static std::atomic<uint32_t> s_last_logged_ref_offset{0};
+    static std::atomic<uint64_t> s_last_fail_log_ms{0};
+
+    const auto texture_ptr = reinterpret_cast<uintptr_t>(texture);
+    if (texture_ptr < 0x10000 || IsBadReadPtr((void*)texture_ptr, sizeof(void*))) {
+        return nullptr;
+    }
+
+    auto cache_and_return = [&](void* resolved) -> void* {
+        if (resolved == nullptr || !is_d3d_resource_ptr(resolved)) {
+            return nullptr;
+        }
+
+        if (!is_d3d12_viable_texture_resource_ptr(resolved) && !is_d3d11_texture_resource_ptr(resolved)) {
+            return nullptr;
+        }
+
+        std::scoped_lock lock(g_tq2_native_fallback_cache_mutex);
+        g_tq2_native_fallback_cache[texture_ptr] = resolved;
+        return resolved;
+    };
+
+    {
+        std::scoped_lock lock(g_tq2_native_fallback_cache_mutex);
+        const auto it = g_tq2_native_fallback_cache.find(texture_ptr);
+        if (it != g_tq2_native_fallback_cache.end()) {
+            if (it->second != nullptr && is_d3d_resource_ptr(it->second)) {
+                if (is_d3d12_viable_texture_resource_ptr(it->second) || is_d3d11_texture_resource_ptr(it->second)) {
+                    return it->second;
+                }
+            }
+
+            g_tq2_native_fallback_cache.erase(it);
+        }
+    }
+
+    if (void* resolved = cache_and_return(resolve_d3d_resource_candidate((void*)texture)); resolved != nullptr) {
+        if (!s_logged_direct_fallback.exchange(true)) {
+            SPDLOG_INFO("TQ2: resolved native resource via direct FRHITexture fallback");
+        }
+        return resolved;
+    }
+
+    if (void* resolved = cache_and_return(scan_object_for_d3d_resource((void*)texture, 0x280)); resolved != nullptr) {
+        if (!s_logged_field_scan.exchange(true)) {
+            SPDLOG_INFO("TQ2: resolved native resource by scanning FRHITexture object fields");
+        }
+        return resolved;
+    }
+
+    constexpr std::array<uint32_t, 18> probe_offsets{
+        0x60, 0x58, 0x68, 0x70, 0x50, 0x48, 0x40, 0x78, 0x80,
+        0x88, 0x30, 0x38, 0x90, 0x98, 0xA0, 0xA8, 0x20, 0x28
+    };
+
+    for (const auto offset : probe_offsets) {
+        if (texture_ptr > (std::numeric_limits<uintptr_t>::max)() - offset) {
+            continue;
+        }
+
+        void* candidate = nullptr;
+        if (!try_read_ptr((void*)(texture_ptr + offset), &candidate) || candidate == nullptr || candidate == texture) {
+            continue;
+        }
+
+        if (void* resolved = cache_and_return(resolve_d3d_resource_candidate(candidate)); resolved != nullptr) {
+            if (s_last_logged_ref_offset.load() != offset) {
+                s_last_logged_ref_offset.store(offset);
+                SPDLOG_INFO("TQ2: resolved native resource via reference offset 0x{:x}", offset);
+            }
+            return resolved;
+        }
+
+        if (void* resolved = cache_and_return(scan_object_for_d3d_resource(candidate, 0x180)); resolved != nullptr) {
+            if (s_last_logged_ref_offset.load() != offset) {
+                s_last_logged_ref_offset.store(offset);
+                SPDLOG_INFO("TQ2: resolved native resource via nested reference scan at offset 0x{:x}", offset);
+            }
+            return resolved;
+        }
+    }
+
+    const auto now_ms = GetTickCount64();
+    const auto last_fail_log_ms = s_last_fail_log_ms.load();
+    if (last_fail_log_ms == 0 || (now_ms - last_fail_log_ms) >= 2000) {
+        SPDLOG_WARN("TQ2: native-resource fallback could not resolve D3D resource for FRHITexture {:x}", texture_ptr);
+        s_last_fail_log_ms.store(now_ms);
+    }
+
+    return nullptr;
+}
 }
 
 // Resolve FRHITexture::GetNativeResource across UE5.7 variants.
@@ -956,6 +1058,19 @@ void* FRHITexture::get_native_resource() const {
         });
 
         if (void* fallback = try_shf_native_resource_fallback(this); fallback != nullptr) {
+            return fallback;
+        }
+
+        return nullptr;
+    }
+
+    if (is_tq2_executable()) {
+        static std::once_flag s_tq2_fallback_only_log_once{};
+        std::call_once(s_tq2_fallback_only_log_once, []() {
+            SPDLOG_INFO("TQ2: using fallback-only FRHITexture::GetNativeResource path.");
+        });
+
+        if (void* fallback = try_tq2_native_resource_fallback(this); fallback != nullptr) {
             return fallback;
         }
 
