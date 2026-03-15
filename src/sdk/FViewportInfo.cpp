@@ -20,6 +20,7 @@
 
 #include "FViewportInfo.hpp"
 #include "DynamicRHI.hpp"
+#include "Utility.hpp"
 
 namespace {
 bool is_likely_d3d_or_dxgi_module(std::string_view module_path_lower) {
@@ -62,6 +63,24 @@ bool is_tq2_executable() {
         });
 
         return lower.find("tq2-win64-shipping.exe") != std::string::npos;
+    }();
+
+    return cached;
+}
+
+bool is_ue57_executable() {
+    static const bool cached = []() {
+        if (const auto version = sdk::search_for_version(utility::get_executable());
+            version && version->find(L"5.7") != std::wstring::npos)
+        {
+            return true;
+        }
+
+        const auto file_version = sdk::get_file_version_info();
+        const auto major = HIWORD(file_version.dwFileVersionMS);
+        const auto minor = LOWORD(file_version.dwFileVersionMS);
+
+        return major == 5 && minor == 7;
     }();
 
     return cached;
@@ -652,6 +671,7 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
     auto resolve_direct_offset = [this]() -> uint32_t {
         const bool is_shf = is_shf_executable();
         const bool is_tq2 = is_tq2_executable();
+        const bool is_ue57 = is_ue57_executable();
 
         static constexpr std::array<uint32_t, 12> generic_offsets_default{
             0x2D8, 0x2E0, 0x2E8, 0x2F0, 0x2F8, 0x300, 0x308, 0x2D0, 0x2C8, 0x2C0, 0x268, 0x258
@@ -659,7 +679,14 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
         static constexpr std::array<uint32_t, 12> generic_offsets_tq2{
             0x2E0, 0x2D8, 0x2E8, 0x2F0, 0x2F8, 0x300, 0x308, 0x2D0, 0x2C8, 0x2C0, 0x268, 0x258
         };
+        static constexpr std::array<uint32_t, 7> ue57_offsets_default{
+            0x2D8, 0x2E0, 0x2E8, 0x2F0, 0x2F8, 0x300, 0x308
+        };
+        static constexpr std::array<uint32_t, 7> ue57_offsets_tq2{
+            0x2E0, 0x2D8, 0x2E8, 0x2F0, 0x2F8, 0x300, 0x308
+        };
         const auto& generic_offsets = is_tq2 ? generic_offsets_tq2 : generic_offsets_default;
+        const auto& ue57_offsets = is_tq2 ? ue57_offsets_tq2 : ue57_offsets_default;
         std::unordered_set<uintptr_t> seen_candidates{};
 
         const auto try_offset = [&](uint32_t offset) -> bool {
@@ -715,6 +742,23 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
             std::call_once(s_shf_direct_fallback_log_once, []() {
                 SPDLOG_WARN("Failed to resolve direct FViewportInfo texture offset for SHf; direct fallback disabled.");
             });
+            g_direct_texture_offset_from_scan = false;
+            return 0;
+        }
+
+        if (is_ue57) {
+            for (const auto offset : ue57_offsets) {
+                if (try_offset(offset)) {
+                    g_direct_texture_offset_from_scan = false;
+                    return offset;
+                }
+            }
+
+            static std::once_flag s_ue57_scan_skip_log_once{};
+            std::call_once(s_ue57_scan_skip_log_once, []() {
+                SPDLOG_WARN("UE5.7: refusing broad FViewportInfo direct-texture scan; waiting for preferred offsets only.");
+            });
+
             g_direct_texture_offset_from_scan = false;
             return 0;
         }
