@@ -49,6 +49,24 @@ bool is_shf_executable() {
     return cached;
 }
 
+bool is_tq2_executable() {
+    static const bool cached = []() {
+        const auto path = utility::get_module_path(utility::get_executable());
+        if (!path) {
+            return false;
+        }
+
+        std::string lower = *path;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+            return (char)std::tolower(c);
+        });
+
+        return lower.find("tq2-win64-shipping.exe") != std::string::npos;
+    }();
+
+    return cached;
+}
+
 constexpr std::array<uint32_t, 16> k_shf_direct_texture_offsets{
     0xA0, 0xA8, 0x98, 0xB0, 0x50,
     0x2F0, 0x2E8, 0x2E0, 0x2D8, 0x2D0, 0x2C8, 0x2C0, 0x300, 0x308, 0x268, 0x258
@@ -633,10 +651,15 @@ FSlateResource* FViewportInfo::get_viewport_rt_texture(IViewportRenderTargetProv
 FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
     auto resolve_direct_offset = [this]() -> uint32_t {
         const bool is_shf = is_shf_executable();
+        const bool is_tq2 = is_tq2_executable();
 
-        static constexpr std::array<uint32_t, 12> generic_offsets{
-            0x2E8, 0x2F0, 0x2F8, 0x300, 0x308, 0x2E0, 0x2D8, 0x2D0, 0x2C8, 0x2C0, 0x268, 0x258
+        static constexpr std::array<uint32_t, 12> generic_offsets_default{
+            0x2D8, 0x2E0, 0x2E8, 0x2F0, 0x2F8, 0x300, 0x308, 0x2D0, 0x2C8, 0x2C0, 0x268, 0x258
         };
+        static constexpr std::array<uint32_t, 12> generic_offsets_tq2{
+            0x2E0, 0x2D8, 0x2E8, 0x2F0, 0x2F8, 0x300, 0x308, 0x2D0, 0x2C8, 0x2C0, 0x268, 0x258
+        };
+        const auto& generic_offsets = is_tq2 ? generic_offsets_tq2 : generic_offsets_default;
         std::unordered_set<uintptr_t> seen_candidates{};
 
         const auto try_offset = [&](uint32_t offset) -> bool {
