@@ -679,11 +679,11 @@ FRHITexture2D* FViewportInfo::get_direct_render_target_texture() {
         static constexpr std::array<uint32_t, 12> generic_offsets_tq2{
             0x2E0, 0x2D8, 0x2E8, 0x2F0, 0x2F8, 0x300, 0x308, 0x2D0, 0x2C8, 0x2C0, 0x268, 0x258
         };
-        static constexpr std::array<uint32_t, 7> ue57_offsets_default{
-            0x2D8, 0x2E0, 0x2E8, 0x2F0, 0x2F8, 0x300, 0x308
+        static constexpr std::array<uint32_t, 2> ue57_offsets_default{
+            0x2D8, 0x2E0
         };
-        static constexpr std::array<uint32_t, 7> ue57_offsets_tq2{
-            0x2E0, 0x2D8, 0x2E8, 0x2F0, 0x2F8, 0x300, 0x308
+        static constexpr std::array<uint32_t, 2> ue57_offsets_tq2{
+            0x2E0, 0x2D8
         };
         const auto& generic_offsets = is_tq2 ? generic_offsets_tq2 : generic_offsets_default;
         const auto& ue57_offsets = is_tq2 ? ue57_offsets_tq2 : ue57_offsets_default;

@@ -12,6 +12,68 @@
 
 namespace sdk {
 namespace slate {
+namespace {
+enum class OwnerRefKind : uint8_t {
+    Any,
+    CallLike,
+    NonCallLike,
+};
+
+static std::optional<uintptr_t> find_owner_function(HMODULE module, uintptr_t target, OwnerRefKind kind) {
+    const auto refs = utility::scan_displacement_references(module, target);
+
+    for (const auto ref : refs) {
+        const auto resolved = utility::resolve_instruction(ref);
+
+        if (!resolved) {
+            continue;
+        }
+
+        const auto mnemonic = std::string_view{resolved->instrux.Mnemonic};
+        const bool is_call_like = mnemonic.starts_with("CALL") || mnemonic.starts_with("JMP");
+
+        if (kind == OwnerRefKind::CallLike && !is_call_like) {
+            continue;
+        }
+
+        if (kind == OwnerRefKind::NonCallLike && is_call_like) {
+            continue;
+        }
+
+        const auto owner = utility::find_function_start_unwind(ref);
+
+        if (!owner || *owner == target) {
+            continue;
+        }
+
+        return owner;
+    }
+
+    return std::nullopt;
+}
+
+static uintptr_t maybe_promote_draw_window_owner(HMODULE module, uintptr_t seed, std::string_view source_label) {
+    auto promoted = seed;
+
+    if (const auto owner = find_owner_function(module, promoted, OwnerRefKind::CallLike)) {
+        SPDLOG_INFO("Promoting {} seed {:x} to direct call owner {:x}", source_label, promoted, *owner);
+        promoted = *owner;
+    }
+
+    if (const auto owner = find_owner_function(module, promoted, OwnerRefKind::CallLike)) {
+        SPDLOG_INFO("Promoting {} seed {:x} to second-level call owner {:x}", source_label, promoted, *owner);
+        promoted = *owner;
+    }
+
+    if (const auto owner = find_owner_function(module, promoted, OwnerRefKind::NonCallLike)) {
+        SPDLOG_INFO("Promoting {} seed {:x} to outer non-call owner {:x}", source_label, promoted, *owner);
+        promoted = *owner;
+    }
+
+    return promoted;
+}
+}
+
 std::optional<uintptr_t> locate_draw_window_renderthread_fn_alternate() {
     static auto result = []() -> std::optional<uintptr_t> {
         ZoneScopedN("sdk::slate::locate_draw_window_renderthread_fn_alternate static init");
@@ -24,56 +86,55 @@ std::optional<uintptr_t> locate_draw_window_renderthread_fn_alternate() {
             return std::nullopt;
         }
 
-        static constexpr std::array fallback_strings{
-            L"UITargetRT",          // UE5.4
-            L"SlateBatches",        // Generic UE5
-            L"SlateOutputTexture",  // UE5.5+
-            L"SlateOutputTarget",   // UE5.7+ (updated render target label)
-            L"SlateRHIRenderer::DrawWindow_RenderThread", // UE5.7+ (explicit function name reference)
+        static constexpr std::array explicit_strings{
+            L"SlateRHIRenderer::DrawWindow_RenderThread",
         };
         static constexpr std::array fallback_strings_narrow{
-            "Slate::DrawWindow_RenderThread", // UE5.7+ (ASCII string ref)
+            "Slate::DrawWindow_RenderThread",
+        };
+        static constexpr std::array helper_strings{
+            L"UITargetRT",
+            L"SlateBatches",
+            L"SlateOutputTexture",
+            L"SlateOutputTarget",
         };
 
-        std::optional<uintptr_t> ref{};
-
-        for (const auto& str : fallback_strings) {
+        for (const auto& str : explicit_strings) {
             SPDLOG_INFO("Trying to locate SlateRHIRenderer::DrawWindow_RenderThread via {}", utility::narrow(str));
-            ref = utility::find_function_from_string_ref(module, str, true);
+            const auto ref = utility::find_function_from_string_ref(module, str, true);
 
             if (ref) {
-                break;
+                SPDLOG_INFO("Found explicit DrawWindow string owner at {:x}", *ref);
+                return *ref;
             }
         }
 
-        if (!ref) {
-            for (const auto& str : fallback_strings_narrow) {
-                SPDLOG_INFO("Trying to locate SlateRHIRenderer::DrawWindow_RenderThread via {}", str);
-                ref = utility::find_function_from_string_ref(module, str, true);
+        for (const auto& str : fallback_strings_narrow) {
+            SPDLOG_INFO("Trying to locate SlateRHIRenderer::DrawWindow_RenderThread via {}", str);
+            const auto ref = utility::find_function_from_string_ref(module, str, true);
 
-                if (ref) {
-                    break;
-                }
+            if (ref) {
+                SPDLOG_INFO("Found explicit DrawWindow string owner at {:x}", *ref);
+                return *ref;
             }
         }
 
-        if (!ref) {
-            SPDLOG_WARN("String based search failed; falling back to Slate.DrawToVRRenderTarget usage scan");
-            return locate_draw_window_renderthread_fn();
-        }
+        for (const auto& str : helper_strings) {
+            SPDLOG_INFO("Trying to locate SlateRHIRenderer::DrawWindow_RenderThread via {}", utility::narrow(str));
+            const auto ref = utility::find_function_from_string_ref(module, str, true);
 
-        if (ref) {
-            const auto func = utility::find_function_start_with_call(*ref);
-
-            if (func) {
-                SPDLOG_INFO("Found SlateRHIRenderer::DrawWindow_RenderThread at {:x}", *func);
-                return func;
+            if (!ref) {
+                continue;
             }
+
+            const auto promoted = maybe_promote_draw_window_owner(module, *ref, utility::narrow(str));
+
+            SPDLOG_INFO("Found SlateRHIRenderer::DrawWindow_RenderThread at {:x}", promoted);
+            return promoted;
         }
 
-        SPDLOG_ERROR("Failed to locate SlateRHIRenderer::DrawWindow_RenderThread (alternate scan)");
-
-        return std::nullopt;
+        SPDLOG_WARN("String based search failed; falling back to Slate.DrawToVRRenderTarget usage scan");
+        return locate_draw_window_renderthread_fn();
     }();
 
     return result;
