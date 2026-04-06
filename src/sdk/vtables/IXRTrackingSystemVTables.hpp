@@ -426,6 +426,136 @@ public:
 };
 }
 
+namespace ue5_4 {
+class IXRTrackingSystemVT : public ue5_3::IXRTrackingSystemVT {
+public:
+    static IXRTrackingSystemVT& get() {
+        static IXRTrackingSystemVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_4 {
+class IXRCameraVT : public ue5_3::IXRCameraVT {
+public:
+    static IXRCameraVT& get() {
+        static IXRCameraVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_4 {
+class IHeadMountedDisplayVT : public ue5_3::IHeadMountedDisplayVT {
+public:
+    static IHeadMountedDisplayVT& get() {
+        static IHeadMountedDisplayVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_5 {
+class IXRTrackingSystemVT : public ue5_4::IXRTrackingSystemVT {
+public:
+    static IXRTrackingSystemVT& get() {
+        static IXRTrackingSystemVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_5 {
+class IXRCameraVT : public ue5_4::IXRCameraVT {
+public:
+    static IXRCameraVT& get() {
+        static IXRCameraVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_5 {
+class IHeadMountedDisplayVT : public ue5_4::IHeadMountedDisplayVT {
+public:
+    static IHeadMountedDisplayVT& get() {
+        static IHeadMountedDisplayVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_6 {
+class IXRTrackingSystemVT : public ue5_5::IXRTrackingSystemVT {
+public:
+    static IXRTrackingSystemVT& get() {
+        static IXRTrackingSystemVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_6 {
+class IXRCameraVT : public ue5_5::IXRCameraVT {
+public:
+    static IXRCameraVT& get() {
+        static IXRCameraVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_6 {
+class IHeadMountedDisplayVT : public ue5_5::IHeadMountedDisplayVT {
+public:
+    static IHeadMountedDisplayVT& get() {
+        static IHeadMountedDisplayVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_7 {
+class IXRTrackingSystemVT : public ue5_6::IXRTrackingSystemVT {
+public:
+    static IXRTrackingSystemVT& get() {
+        static IXRTrackingSystemVT instance;
+        return instance;
+    }
+
+    // Removed from IXRTrackingSystem in UE 5.7, so later slots shift down by one.
+    std::optional<size_t> GetMotionControllerData_index() const override { return std::nullopt; }
+    std::optional<size_t> GetCurrentInteractionProfile_index() const override { return 54; }
+    std::optional<size_t> ConfigureGestures_index() const override { return 55; }
+    std::optional<size_t> ConnectRemoteXRDevice_index() const override { return 56; }
+    std::optional<size_t> DisconnectRemoteXRDevice_index() const override { return 57; }
+    std::optional<size_t> GetPlayAreaBounds_index() const override { return 58; }
+    std::optional<size_t> GetTrackingOriginTransform_index() const override { return 59; }
+    std::optional<size_t> GetPlayAreaRect_index() const override { return 60; }
+};
+}
+
+namespace ue5_7 {
+class IXRCameraVT : public ue5_6::IXRCameraVT {
+public:
+    static IXRCameraVT& get() {
+        static IXRCameraVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_7 {
+class IHeadMountedDisplayVT : public ue5_6::IHeadMountedDisplayVT {
+public:
+    static IHeadMountedDisplayVT& get() {
+        static IHeadMountedDisplayVT instance;
+        return instance;
+    }
+};
+}
+
 namespace ue5_1 {
 class IXRTrackingSystemVT : public detail::IXRTrackingSystemVT {
 public:

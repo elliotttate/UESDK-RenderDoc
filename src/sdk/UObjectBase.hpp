@@ -11,12 +11,20 @@ class UFunction;
 class UObjectBase {
 public:
     void update_offsets(sdk::UObjectBase* next_object);
+    std::wstring get_name_safe() const;
     std::wstring get_full_name() const;
     void process_event(UFunction* function, void* params);
     void call_function(const wchar_t* name, void* params);
     void add_to_root();
     void remove_from_root();
     bool is_pending_kill_or_unreachable() const;
+    bool has_all_object_flags(uint32_t flags) const {
+        return (get_object_flags() & flags) == flags;
+    }
+
+    bool has_uninitialized_native_name() const {
+        return has_all_object_flags(RF_MARK_AS_NATIVE | RF_NEED_INITIALIZATION);
+    }
 
     UClass* get_class() const {
         return *(UClass**)((uintptr_t)this + s_class_private_offset);
@@ -69,6 +77,9 @@ public:
     static std::optional<uintptr_t> get_vtable();
     static std::optional<uintptr_t> get_destructor();
     static std::optional<uintptr_t> get_add_object();
+
+    static constexpr uint32_t RF_MARK_AS_NATIVE{0x00000004};
+    static constexpr uint32_t RF_NEED_INITIALIZATION{0x00000200};
 
 private:
     using ProcessEventFn = void(*)(UObjectBase*, UFunction*, void*);

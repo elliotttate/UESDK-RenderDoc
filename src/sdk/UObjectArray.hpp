@@ -13,11 +13,14 @@ T* find_uobject(const std::wstring& full_name, bool cached = true) {
 }
 
 struct FUObjectItem {
-    alignas(void*) uint8_t data[0x20]{};
-
     UObjectBase* get_object() const;
     uint32_t get_flags() const;
-    volatile uint32_t* get_flags_ptr() const;
+    int32_t get_cluster_index() const;
+    int32_t get_serial_number() const;
+    bool compare_exchange_flags(uint32_t expected, uint32_t desired);
+
+private:
+    uint8_t m_storage[0x18]{};
 };
 
 struct FUObjectArray {
@@ -45,6 +48,18 @@ struct FUObjectArray {
 
     static size_t get_item_flags_offset() {
         return s_item_flags_offset;
+    }
+
+    static size_t get_item_cluster_index_offset() {
+        return s_item_cluster_index_offset;
+    }
+
+    static size_t get_item_serial_number_offset() {
+        return s_item_serial_number_offset;
+    }
+
+    static bool uses_flags_and_refcount_layout() {
+        return s_uses_flags_and_refcount_layout;
     }
 
     int32_t get_object_count() {
@@ -98,13 +113,7 @@ struct FUObjectArray {
             return (void*)((uintptr_t)this + OBJECTS_OFFSET);
         }
 
-        void* ptr = *(void**)((uintptr_t)this + OBJECTS_OFFSET);
-
-        if ((uintptr_t)ptr & 1) {
-            ptr = (void*)((uintptr_t)ptr & ~uintptr_t(1));
-        }
-
-        return ptr;
+        return *(void**)((uintptr_t)this + OBJECTS_OFFSET);
     }
 
 public:
@@ -122,21 +131,14 @@ private:
     static inline bool s_is_chunked{false};
     static inline bool s_is_inlined_array{false};
     static inline bool s_uses_different_chunk_size{false};
+    static inline bool s_uses_flags_and_refcount_layout{false};
     static inline uint32_t s_custom_objects_per_chunk{OBJECTS_PER_CHUNK};
-    static inline int32_t s_item_distance{sizeof(FUObjectItem)}; // bruteforced later for older versions
-    static inline size_t s_item_object_offset{0};
-    static inline size_t s_item_flags_offset{sizeof(void*)};
+    static inline int32_t s_item_distance{0x18}; // bruteforced later for older versions
+    static inline uint32_t s_item_object_offset{0x0};
+    static inline uint32_t s_item_flags_offset{0x8};
+    static inline uint32_t s_item_cluster_index_offset{0xC};
+    static inline uint32_t s_item_serial_number_offset{0x10};
+
+    static void initialize_item_layout();
 };
-
-inline UObjectBase* FUObjectItem::get_object() const {
-    return *reinterpret_cast<UObjectBase* const*>(reinterpret_cast<const uint8_t*>(this) + FUObjectArray::get_item_object_offset());
-}
-
-inline uint32_t FUObjectItem::get_flags() const {
-    return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(this) + FUObjectArray::get_item_flags_offset());
-}
-
-inline volatile uint32_t* FUObjectItem::get_flags_ptr() const {
-    return reinterpret_cast<volatile uint32_t*>(reinterpret_cast<uint8_t*>(const_cast<FUObjectItem*>(this)) + FUObjectArray::get_item_flags_offset());
-}
 }

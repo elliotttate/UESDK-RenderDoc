@@ -15,6 +15,24 @@
 #include "EngineModule.hpp"
 
 namespace sdk {
+namespace {
+std::wstring read_utf8_object_name(uintptr_t address) {
+    const auto utf8_name = *(const char**)address;
+
+    if (utf8_name == nullptr || IsBadReadPtr(utf8_name, 1) || (uintptr_t)utf8_name < 0x10000) {
+        return {};
+    }
+
+    const auto len = strnlen_s(utf8_name, 512);
+
+    if (len == 0 || len >= 512) {
+        return {};
+    }
+
+    return utility::widen(std::string_view{utf8_name, len});
+}
+}
+
 void UObjectBase::update_offsets(sdk::UObjectBase* next_object) {
     if (s_attempted_update_offsets) {
         return;
@@ -721,19 +739,45 @@ std::optional<uintptr_t> UObjectBase::get_add_object() {
 }
 
 std::wstring UObjectBase::get_full_name() const {
+    if (this == nullptr || (uintptr_t)this < 0x10000 || IsBadReadPtr((void*)this, sizeof(void*))) {
+        return L"null";
+    }
+
     auto c = get_class();
 
     if (c == nullptr) {
         return L"null";
     }
 
-    auto obj_name = get_fname().to_string();
+    auto obj_name = get_name_safe();
 
-    for (auto outer = this->get_outer(); outer != nullptr && outer != this; outer = outer->get_outer()) {
-        obj_name = outer->get_fname().to_string() + L'.' + obj_name;
+    if (obj_name.empty()) {
+        obj_name = L"<InvalidName>";
     }
 
-    return c->get_fname().to_string() + L' ' + obj_name;
+    size_t outer_depth{};
+    for (auto outer = this->get_outer(); outer != nullptr && outer != this && outer_depth < 64; outer = outer->get_outer(), ++outer_depth) {
+        if ((uintptr_t)outer < 0x10000 || IsBadReadPtr((void*)outer, sizeof(void*))) {
+            obj_name = L"<InvalidOuter>." + obj_name;
+            break;
+        }
+
+        auto outer_name = outer->get_name_safe();
+
+        if (outer_name.empty()) {
+            outer_name = L"<InvalidOuter>";
+        }
+
+        obj_name = outer_name + L'.' + obj_name;
+    }
+
+    auto class_name = c->get_name_safe();
+
+    if (class_name.empty()) {
+        class_name = L"<InvalidClass>";
+    }
+
+    return class_name + L' ' + obj_name;
 }
 
 void UObjectBase::process_event(sdk::UFunction* func, void* params) {
@@ -774,8 +818,7 @@ void UObjectBase::add_to_root() {
     }
 
     while (true) {
-        auto flags_ptr = object_item->get_flags_ptr();
-        const auto initial_value = *flags_ptr;
+        const auto initial_value = object_item->get_flags();
 
         if (initial_value & (1 << 30)) {
             break;
@@ -783,7 +826,7 @@ void UObjectBase::add_to_root() {
 
         const auto new_value = initial_value | (1 << 30);
 
-        if (_InterlockedCompareExchange((volatile LONG*)flags_ptr, (LONG)new_value, (LONG)initial_value) == initial_value) {
+        if (object_item->compare_exchange_flags(initial_value, new_value)) {
             break;
         }
     }
@@ -804,8 +847,7 @@ void UObjectBase::remove_from_root() {
     }
 
     while (true) {
-        auto flags_ptr = object_item->get_flags_ptr();
-        const auto initial_value = *flags_ptr;
+        const auto initial_value = object_item->get_flags();
 
         if ((initial_value & (1 << 30)) == 0) {
             break;
@@ -813,7 +855,7 @@ void UObjectBase::remove_from_root() {
 
         const auto new_value = initial_value & ~(1 << 30);
 
-        if (_InterlockedCompareExchange((volatile LONG*)flags_ptr, (LONG)new_value, (LONG)initial_value) == initial_value) {
+        if (object_item->compare_exchange_flags(initial_value, new_value)) {
             break;
         }
     }
@@ -831,5 +873,27 @@ bool UObjectBase::is_pending_kill_or_unreachable() const {
     }
 
     return (object_item->get_flags() & (1 << 29)) != 0;
+}
+
+std::wstring UObjectBase::get_name_safe() const {
+    if (this == nullptr || (uintptr_t)this < 0x10000 || IsBadReadPtr((void*)this, sizeof(void*))) {
+        return {};
+    }
+
+    if (this->has_uninitialized_native_name()) {
+        if (auto name = read_utf8_object_name((uintptr_t)this + s_fname_offset); !name.empty()) {
+            return name;
+        }
+
+        return L"<UninitializedNativeName>";
+    }
+
+    const auto& fname = get_fname();
+
+    if (fname.a1 < 0 || fname.a2 < 0) {
+        return {};
+    }
+
+    return fname.to_string();
 }
 }

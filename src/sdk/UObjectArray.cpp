@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
 #include <shared_mutex>
@@ -26,8 +27,106 @@
 #include "FEnumProperty.hpp"
 #include "UObjectHashTables.hpp"
 #include "UObjectArray.hpp"
+#include "Utility.hpp"
 
 namespace sdk {
+namespace {
+bool is_plausible_uobject(const sdk::UObjectBase* object) {
+    if (object == nullptr || (uintptr_t)object < 0x10000 || ((uintptr_t)object & (sizeof(void*) - 1)) != 0) {
+        return false;
+    }
+
+    if (IsBadReadPtr(object, sizeof(void*))) {
+        return false;
+    }
+
+    const auto vtable = *(void* const*)object;
+
+    if (vtable == nullptr || (uintptr_t)vtable < 0x10000 || IsBadReadPtr(vtable, sizeof(void*))) {
+        return false;
+    }
+
+    const auto vfunc = *(void* const*)vtable;
+    return vfunc != nullptr && !IsBadReadPtr(vfunc, sizeof(void*));
+}
+
+sdk::UObjectBase* get_valid_object(const FUObjectItem* item) {
+    if (item == nullptr) {
+        return nullptr;
+    }
+
+    const auto object = item->get_object();
+    return is_plausible_uobject(object) ? object : nullptr;
+}
+
+sdk::UObjectBase* find_next_initialized_object(FUObjectArray* array, int32_t start_index) {
+    if (array == nullptr) {
+        return nullptr;
+    }
+
+    const auto object_count = std::min<int32_t>(array->get_object_count(), start_index + 128);
+
+    sdk::UObjectBase* first_initialized{};
+
+    for (auto i = start_index; i < object_count; ++i) {
+        const auto item = array->get_object(i);
+        const auto object = get_valid_object(item);
+
+        if (object == nullptr) {
+            continue;
+        }
+
+        if (object->has_uninitialized_native_name()) {
+            continue;
+        }
+
+        if (first_initialized == nullptr) {
+            first_initialized = object;
+        }
+
+        if (object->get_name_safe() == L"Object") {
+            return object;
+        }
+    }
+
+    return first_initialized;
+}
+}
+
+UObjectBase* FUObjectItem::get_object() const {
+    return *(UObjectBase* const*)((uintptr_t)this + FUObjectArray::get_item_object_offset());
+}
+
+uint32_t FUObjectItem::get_flags() const {
+    if (FUObjectArray::uses_flags_and_refcount_layout()) {
+        return (uint32_t)(*(const uint64_t*)((uintptr_t)this + FUObjectArray::get_item_flags_offset()) >> 32);
+    }
+
+    return *(const uint32_t*)((uintptr_t)this + FUObjectArray::get_item_flags_offset());
+}
+
+int32_t FUObjectItem::get_cluster_index() const {
+    return *(const int32_t*)((uintptr_t)this + FUObjectArray::get_item_cluster_index_offset());
+}
+
+int32_t FUObjectItem::get_serial_number() const {
+    return *(const int32_t*)((uintptr_t)this + FUObjectArray::get_item_serial_number_offset());
+}
+
+bool FUObjectItem::compare_exchange_flags(uint32_t expected, uint32_t desired) {
+    if (FUObjectArray::uses_flags_and_refcount_layout()) {
+        auto storage = (volatile LONG64*)((uintptr_t)this + FUObjectArray::get_item_flags_offset());
+        const auto current = *(volatile LONG64*)storage;
+        const auto low_bits = (uint64_t)current & 0xFFFFFFFFULL;
+        const auto expected_value = low_bits | ((uint64_t)expected << 32);
+        const auto desired_value = low_bits | ((uint64_t)desired << 32);
+        return _InterlockedCompareExchange64(storage, (LONG64)desired_value, (LONG64)expected_value) == (LONG64)expected_value;
+    }
+
+    auto storage = (volatile LONG*)((uintptr_t)this + FUObjectArray::get_item_flags_offset());
+    return _InterlockedCompareExchange(storage, (LONG)desired, (LONG)expected) == (LONG)expected;
+}
+
 UObjectBase* find_uobject(const std::wstring& full_name, bool cached) {
     // Simpler version of UObjectReference because I haven't added
     // internal verification for validity of the internal index and pending kill/unreachable
@@ -53,7 +152,7 @@ UObjectBase* find_uobject(const std::wstring& full_name, bool cached) {
             auto& cached = *it->second;
             const auto item = objs->get_object(cached.array_index);
 
-            if (item != nullptr && item->get_object() == cached.instance && *(void**)cached.instance == cached.vtable) {
+            if (item != nullptr && item->get_object() == cached.instance && is_plausible_uobject(cached.instance) && *(void**)cached.instance == cached.vtable) {
                 return cached.instance;
             }
         }
@@ -65,9 +164,13 @@ UObjectBase* find_uobject(const std::wstring& full_name, bool cached) {
             continue;
         }
 
-        const auto object = item->get_object();
+        const auto object = get_valid_object(item);
 
         if (object == nullptr) {
+            continue;
+        }
+
+        if (object->has_uninitialized_native_name()) {
             continue;
         }
 
@@ -86,10 +189,48 @@ UObjectBase* find_uobject(const std::wstring& full_name, bool cached) {
     return nullptr;
 }
 
+void FUObjectArray::initialize_item_layout() {
+    static bool initialized{};
+
+    if (initialized) {
+        return;
+    }
+
+    initialized = true;
+
+    const auto version = sdk::get_file_version_info();
+    const auto major = HIWORD(version.dwFileVersionMS);
+    const auto minor = LOWORD(version.dwFileVersionMS);
+
+    if (major > 5 || (major == 5 && minor >= 7)) {
+        s_uses_flags_and_refcount_layout = true;
+        s_item_object_offset = 0x8;
+        s_item_flags_offset = 0x0;
+        s_item_serial_number_offset = 0x10;
+        s_item_cluster_index_offset = 0x14;
+        s_item_distance = 0x18;
+
+        SPDLOG_INFO("[FUObjectArray] Using UE5.7+ FUObjectItem layout (object=0x{:x}, flags64=0x{:x}, serial=0x{:x}, cluster=0x{:x}, size=0x{:x})",
+            s_item_object_offset, s_item_flags_offset, s_item_serial_number_offset, s_item_cluster_index_offset, s_item_distance);
+        return;
+    }
+
+    s_uses_flags_and_refcount_layout = false;
+    s_item_object_offset = 0x0;
+    s_item_flags_offset = 0x8;
+    s_item_cluster_index_offset = 0xC;
+    s_item_serial_number_offset = 0x10;
+    s_item_distance = 0x18;
+
+    SPDLOG_INFO("[FUObjectArray] Using legacy FUObjectItem layout (object=0x{:x}, flags=0x{:x}, cluster=0x{:x}, serial=0x{:x}, size=0x{:x})",
+        s_item_object_offset, s_item_flags_offset, s_item_cluster_index_offset, s_item_serial_number_offset, s_item_distance);
+}
+
 FUObjectArray* FUObjectArray::get() try {
     static auto result = []() -> FUObjectArray* {
         ZoneScopedN("sdk::FUObjectArray::get static init");
         SPDLOG_INFO("[FUObjectArray::get] Searching for FUObjectArray...");
+        initialize_item_layout();
 
         const auto core_uobject = sdk::get_ue_module(L"CoreUObject");
 
@@ -173,31 +314,6 @@ FUObjectArray* FUObjectArray::get() try {
                 return utility::ExhaustionResult::CONTINUE;
             }
 
-            struct CandidateStateGuard {
-                int32_t prev_item_distance{ s_item_distance };
-                size_t prev_item_object_offset{ s_item_object_offset };
-                size_t prev_item_flags_offset{ s_item_flags_offset };
-                bool prev_is_chunked{ s_is_chunked };
-                bool prev_is_inlined{ s_is_inlined_array };
-                bool commit{ false };
-
-                ~CandidateStateGuard() {
-                    if (!commit) {
-                        s_item_distance = prev_item_distance;
-                        s_item_object_offset = prev_item_object_offset;
-                        s_item_flags_offset = prev_item_flags_offset;
-                        s_is_chunked = prev_is_chunked;
-                        s_is_inlined_array = prev_is_inlined;
-                    }
-                }
-            };
-
-            CandidateStateGuard candidate_guard{};
-            s_is_chunked = false;
-            s_is_inlined_array = false;
-            s_item_object_offset = 0;
-            s_item_flags_offset = sizeof(void*);
-
             // Now, we need to analyze this "structure" to see if it's actually a GUObjectArray
             // We need to make sure the integer values look integer-like, and if casting them
             // to 8 bytes, they must point to bad memory
@@ -221,6 +337,30 @@ FUObjectArray* FUObjectArray::get() try {
             int32_t& potential_chunked_obj_count = *(int32_t*)(*displacement + 0x24);
             int32_t& potential_max_chunks = *(int32_t*)(*displacement + 0x28);
             int32_t& potential_num_chunks = *(int32_t*)(*displacement + 0x2C);
+
+            // Verify that the first object in the list is valid
+            if (potential_obj_obj_objects != nullptr && !IsBadReadPtr(potential_obj_obj_objects, get_item_object_offset() + sizeof(void*))) {
+                const auto first_obj = *(void**)((uintptr_t)potential_obj_obj_objects + get_item_object_offset());
+
+                if (first_obj == nullptr || IsBadReadPtr(first_obj, sizeof(void*))) {
+                    SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first object", *displacement);
+                    return utility::ExhaustionResult::CONTINUE;
+                }
+
+                const auto first_vtable = *(void**)first_obj;
+
+                if (first_vtable == nullptr || IsBadReadPtr(first_vtable, sizeof(void*))) {
+                    SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first vtable", *displacement);
+                    return utility::ExhaustionResult::CONTINUE;
+                }
+
+                const auto first_vfunc = *(void**)first_vtable;
+
+                if (first_vfunc == nullptr || IsBadReadPtr(first_vfunc, sizeof(void*))) {
+                    SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first vfunc", *displacement);
+                    return utility::ExhaustionResult::CONTINUE;
+                }
+            }
 
             // Do an initial check to see if we're operating on <= 4.10,
             // which means the array is inlined and the size and chunk amount is stored at 0x1010 (512 * 8 + OBJECTS_OFFSET)
@@ -274,72 +414,6 @@ FUObjectArray* FUObjectArray::get() try {
             }
 
             if (!s_is_inlined_array) {
-                const bool candidate_chunked = potential_max_chunks > 0 &&
-                    potential_num_chunks > 0 &&
-                    potential_max_chunks < 1000 &&
-                    potential_num_chunks <= potential_max_chunks;
-                void* obj_objects_ptr = potential_obj_obj_objects;
-
-                if (candidate_chunked && obj_objects_ptr != nullptr && ((uintptr_t)obj_objects_ptr & 1) != 0) {
-                    obj_objects_ptr = (void*)((uintptr_t)obj_objects_ptr & ~uintptr_t(1));
-                }
-
-                // Verify that the first object in the list is valid
-                if (obj_objects_ptr != nullptr && !IsBadReadPtr(obj_objects_ptr, sizeof(void*))) {
-                    if (candidate_chunked) {
-                        const auto first_chunk = *(void**)obj_objects_ptr;
-
-                        if (first_chunk == nullptr || IsBadReadPtr(first_chunk, sizeof(void*))) {
-                            SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first chunk", *displacement);
-                            return utility::ExhaustionResult::CONTINUE;
-                        }
-
-                        auto has_valid_object = [&](size_t object_offset) -> bool {
-                            const auto first_obj = *(void**)((uintptr_t)first_chunk + object_offset);
-
-                            if (first_obj == nullptr || IsBadReadPtr(first_obj, sizeof(void*)) || ((uintptr_t)first_obj & 1) != 0) {
-                                return false;
-                            }
-
-                            const auto first_vtable = *(void**)first_obj;
-
-                            if (first_vtable == nullptr || IsBadReadPtr(first_vtable, sizeof(void*)) || ((uintptr_t)first_vtable & 1) != 0) {
-                                return false;
-                            }
-
-                            const auto first_vfunc = *(void**)first_vtable;
-
-                            return first_vfunc != nullptr && !IsBadReadPtr(first_vfunc, sizeof(void*));
-                        };
-
-                        if (!has_valid_object(0) && !has_valid_object(sizeof(void*))) {
-                            SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first object", *displacement);
-                            return utility::ExhaustionResult::CONTINUE;
-                        }
-                    } else {
-                        const auto first_obj = *(void**)obj_objects_ptr;
-
-                        if (first_obj == nullptr || IsBadReadPtr(first_obj, sizeof(void*))) {
-                            SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first object", *displacement);
-                            return utility::ExhaustionResult::CONTINUE;
-                        }
-
-                        const auto first_vtable = *(void**)first_obj;
-
-                        if (first_vtable == nullptr || IsBadReadPtr(first_vtable, sizeof(void*))) {
-                            SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first vtable", *displacement);
-                            return utility::ExhaustionResult::CONTINUE;
-                        }
-
-                        const auto first_vfunc = *(void**)first_vtable;
-
-                        if (first_vfunc == nullptr || IsBadReadPtr(first_vfunc, sizeof(void*))) {
-                            SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer @ first vfunc", *displacement);
-                            return utility::ExhaustionResult::CONTINUE;
-                        }
-                    }
-                }
-
                 // Seen one of these be -1 normally, so we can't just rule out < 0, it has to be < -1
                 if (potential_obj_first_gc_index < -1 || potential_obj_last_non_gc_index < -1 || potential_obj_max_objects_not_consid_by_gc < -1) {
                     SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to negative values", *displacement);
@@ -358,21 +432,12 @@ FUObjectArray* FUObjectArray::get() try {
                 }*/
 
                 if (*(uint8_t*)&potential_obj_is_open_for_disregard_for_gc > 1) {
-                    SPDLOG_INFO("Potential GUObjectArray at 0x{:x} has non-boolean OpenForDisregardForGC, continuing with other checks", *displacement);
-                }
-
-                if (obj_objects_ptr == nullptr || IsBadReadPtr(obj_objects_ptr, sizeof(void*))) {
-                    SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer", *displacement);
+                    SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid boolean", *displacement);
                     return utility::ExhaustionResult::CONTINUE;
                 }
 
-                const auto candidate_obj_max = candidate_chunked ? potential_chunked_obj_max : potential_obj_obj_max;
-                const auto candidate_obj_count = candidate_chunked ? potential_chunked_obj_count : potential_obj_obj_count;
-
-                if (candidate_obj_max <= 0 || candidate_obj_count <= 0 || candidate_obj_max < candidate_obj_count ||
-                    candidate_obj_max > 100000000 || candidate_obj_count > 100000000) {
-                    SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid object counts (max {}, count {})",
-                        *displacement, candidate_obj_max, candidate_obj_count);
+                if (potential_obj_obj_objects == nullptr || IsBadReadPtr(potential_obj_obj_objects, sizeof(void*))) {
+                    SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to invalid pointer", *displacement);
                     return utility::ExhaustionResult::CONTINUE;
                 }
             }
@@ -384,14 +449,8 @@ FUObjectArray* FUObjectArray::get() try {
 
                     bool any_failed = false;
 
-                    void* obj_objects_ptr = potential_obj_obj_objects;
-
-                    if (obj_objects_ptr != nullptr && ((uintptr_t)obj_objects_ptr & 1) != 0) {
-                        obj_objects_ptr = (void*)((uintptr_t)obj_objects_ptr & ~uintptr_t(1));
-                    }
-
                     for (auto i = 0; i < potential_num_chunks; ++i) {
-                        auto potential_chunked_obj = *(void**)((uintptr_t)obj_objects_ptr + (i * sizeof(void*)));
+                        auto potential_chunked_obj = *(void**)((uintptr_t)potential_obj_obj_objects + (i * sizeof(void*)));
 
                         if (potential_chunked_obj == nullptr || IsBadReadPtr(potential_chunked_obj, sizeof(void*))) {
                             SPDLOG_INFO("GUObjectArray failed to pass the chunked test");
@@ -416,9 +475,7 @@ FUObjectArray* FUObjectArray::get() try {
             // Make sure the GUObjectArray has a valid object count. It usually has at least thousands. Small counts are invalid.
             // This could change if we are trying to find the GUObjectArray right when the game starts.
             const auto potential_result = (FUObjectArray*)*displacement;
-            const auto potential_object_count = potential_result->get_object_count();
-
-            if (potential_object_count <= 10) {
+            if (potential_result->get_object_count() <= 10) {
                 SPDLOG_INFO("Skipping potential GUObjectArray at 0x{:x} due to extremely small object count", *displacement);
                 return utility::ExhaustionResult::CONTINUE;
             }
@@ -427,64 +484,55 @@ FUObjectArray* FUObjectArray::get() try {
             // Locate the distance between FUObjectItems
             const auto first_item = potential_result->get_object(0);
             bool distance_determined = false;
-            int32_t candidate_item_distance = 0;
-            size_t candidate_object_offset = s_item_object_offset;
 
             // We used to increment by sizeof(void*) here but found that in extremely rare cases the
             // target game may have turned off the structure alignment which is supposed to pad the size up to sizeof(void*)
             // so we need to increment by 4 instead of sizeof(void*)
             for (auto i = sizeof(void*); i < 0x50; i += 4) try {
                 const auto potential_next_item = (void*)((uintptr_t)first_item + i);
-                for (const auto object_offset : {size_t(0), sizeof(void*)}) {
-                    const auto potential_obj = *(void**)((uintptr_t)potential_next_item + object_offset);
+                const auto potential_obj = *(void**)((uintptr_t)potential_next_item + get_item_object_offset());
 
-                    // Make sure the "object" is valid
-                    if (potential_obj == nullptr || IsBadReadPtr(potential_obj, sizeof(void*)) || ((uintptr_t)potential_obj & 1) != 0) {
-                        continue;
-                    }
-
-                    // Now make sure the vtable is valid too
-                    if (*(void**)potential_obj == nullptr || IsBadReadPtr(*(void**)potential_obj, sizeof(void*)) || ((uintptr_t)*(void**)potential_obj & 1) != 0) {
-                        continue;
-                    }
-
-                    // Make sure the first virtual function exists
-                    if (**(void***)potential_obj == nullptr || IsBadReadPtr(**(void***)potential_obj, sizeof(void*))) {
-                        continue;
-                    }
-
-                    // Now make sure the next "object" is valid
-                    // We check the second item because of the 4 byte stride
-                    // when we used to do sizeof(void*), this was not necessary
-                    // we don't want something on a 4 byte boundary that looks like a valid pointer but is actually not
-                    const auto potential_next_next_item = (void*)((uintptr_t)potential_next_item + i);
-                    const auto potential_next_obj = *(void**)((uintptr_t)potential_next_next_item + object_offset);
-
-                    // Make sure the "object" is valid
-                    if (potential_next_obj == nullptr || IsBadReadPtr(potential_next_obj, sizeof(void*)) || ((uintptr_t)potential_next_obj & 1) != 0) {
-                        continue;
-                    }
-                    
-                    // Now make sure the vtable is valid too
-                    if (*(void**)potential_next_obj == nullptr || IsBadReadPtr(*(void**)potential_next_obj, sizeof(void*)) || ((uintptr_t)*(void**)potential_next_obj & 1) != 0) {
-                        continue;
-                    }
-
-                    // Now make sure the first virtual function exists
-                    if (**(void***)potential_next_obj == nullptr || IsBadReadPtr(**(void***)potential_next_obj, sizeof(void*))) {
-                        continue;
-                    }
-
-                    SPDLOG_INFO("[FUObjectArray::get] FUObjectItem distance: 0x{:x}", i);
-                    candidate_item_distance = i;
-                    candidate_object_offset = object_offset;
-                    distance_determined = true;
-                    break;
+                // Make sure the "object" is valid
+                if (potential_obj == nullptr || IsBadReadPtr(potential_obj, sizeof(void*)) || ((uintptr_t)potential_obj & 1) != 0) {
+                    continue;
                 }
 
-                if (distance_determined) {
-                    break;
+                // Now make sure the vtable is valid too
+                if (*(void**)potential_obj == nullptr || IsBadReadPtr(*(void**)potential_obj, sizeof(void*)) || ((uintptr_t)*(void**)potential_obj & 1) != 0) {
+                    continue;
                 }
+
+                // Make sure the first virtual function exists
+                if (**(void***)potential_obj == nullptr || IsBadReadPtr(**(void***)potential_obj, sizeof(void*))) {
+                    continue;
+                }
+
+                // Now make sure the next "object" is valid
+                // We check the second item because of the 4 byte stride
+                // when we used to do sizeof(void*), this was not necessary
+                // we don't want something on a 4 byte boundary that looks like a valid pointer but is actually not
+                const auto potential_next_next_item = (void*)((uintptr_t)potential_next_item + i);
+                const auto potential_next_obj = *(void**)((uintptr_t)potential_next_next_item + get_item_object_offset());
+
+                // Make sure the "object" is valid
+                if (potential_next_obj == nullptr || IsBadReadPtr(potential_next_obj, sizeof(void*)) || ((uintptr_t)potential_next_obj & 1) != 0) {
+                    continue;
+                }
+                
+                // Now make sure the vtable is valid too
+                if (*(void**)potential_next_obj == nullptr || IsBadReadPtr(*(void**)potential_next_obj, sizeof(void*)) || ((uintptr_t)*(void**)potential_next_obj & 1) != 0) {
+                    continue;
+                }
+
+                // Now make sure the first virtual function exists
+                if (**(void***)potential_next_obj == nullptr || IsBadReadPtr(**(void***)potential_next_obj, sizeof(void*))) {
+                    continue;
+                }
+
+                SPDLOG_INFO("[FUObjectArray::get] FUObjectItem distance: 0x{:x}", i);
+                s_item_distance = i;
+                distance_determined = true;
+                break;
             } catch(...) {
                 continue; // we can try again.
             }
@@ -494,61 +542,28 @@ FUObjectArray* FUObjectArray::get() try {
                 return utility::ExhaustionResult::CONTINUE;
             }
 
-            s_item_distance = candidate_item_distance;
-            s_item_object_offset = candidate_object_offset;
-            s_item_flags_offset = candidate_object_offset == 0 ? sizeof(void*) : 0;
-            SPDLOG_INFO("[FUObjectArray::get] FUObjectItem object offset: 0x{:x}", s_item_object_offset);
+            // Now verify
+            for (auto i = 0; i < potential_result->get_object_count(); ++i) try {
+                const auto item = potential_result->get_object(i);
 
-            // Validate sampled entries instead of requiring every slot to contain a valid UObject.
-            // Newer builds can legitimately contain holes/invalid entries in the active range.
-            constexpr int32_t target_samples = 2048;
-            const int32_t sample_stride = potential_object_count > target_samples ? (potential_object_count / target_samples) : 1;
-            int32_t examined_samples = 0;
-            int32_t valid_samples = 0;
-
-            for (auto i = 0; i < potential_object_count && examined_samples < target_samples; i += sample_stride) try {
-                ++examined_samples;
-                const auto potential_obj = potential_result->get_object(i);
-
-                if (potential_obj == nullptr || IsBadReadPtr(potential_obj, sizeof(void*))) {
-                    continue;
+                if (item == nullptr || IsBadReadPtr(item, sizeof(void*))) {
+                    SPDLOG_ERROR("[FUObjectArray::get] Failed to read potential object at index {} for {:x}, skipping", i, *displacement);
+                    return utility::ExhaustionResult::CONTINUE;
                 }
 
-                const auto obj = potential_obj->get_object();
+                const auto potential_obj = item->get_object();
 
-                if (obj == nullptr || IsBadReadPtr(obj, sizeof(void*)) || ((uintptr_t)obj & 1) != 0) {
-                    continue;
-                }
-
-                const auto vtable = *(void***)obj;
-
-                if (vtable == nullptr || IsBadReadPtr(vtable, sizeof(void*)) || ((uintptr_t)vtable & 1) != 0) {
-                    continue;
-                }
-
-                if (*vtable == nullptr || IsBadReadPtr(*vtable, sizeof(void*))) {
-                    continue;
-                }
-
-                ++valid_samples;
-
-                // Stop early once we've seen enough plausible UObject entries.
-                if (valid_samples >= 64 && examined_samples >= 128) {
-                    break;
+                if (potential_obj != nullptr && !is_plausible_uobject(potential_obj)) {
+                    SPDLOG_ERROR("[FUObjectArray::get] Failed to validate potential object at index {} for {:x}, skipping", i, *displacement);
+                    return utility::ExhaustionResult::CONTINUE;
                 }
             } catch(...) {
-                continue;
-            }
-
-            if (valid_samples < 16 || (valid_samples * 100) < examined_samples) {
-                SPDLOG_ERROR("[FUObjectArray::get] Candidate {:x} failed sampled UObject validation (valid {}, sampled {}, count {})",
-                    *displacement, valid_samples, examined_samples, potential_object_count);
+                SPDLOG_ERROR("[FUObjectArray::get] Failed to read potential object at index {} for {:x}, skipping (exception)", i, *displacement);
                 return utility::ExhaustionResult::CONTINUE;
             }
 
             SPDLOG_INFO("[FUObjectArray::get] Found GUObjectArray at 0x{:x}", *displacement);
             result = potential_result;
-            candidate_guard.commit = true;
             return utility::ExhaustionResult::BREAK;
         });
 
@@ -562,10 +577,9 @@ FUObjectArray* FUObjectArray::get() try {
 
         try {
             if (auto item = result->get_object(0); item != nullptr) {
-                if (item->get_object() != nullptr) {
-                    const auto next_object_entry = result->get_object(1);
-                    const auto next_object = next_object_entry != nullptr ? next_object_entry->get_object() : nullptr;
-                    item->get_object()->update_offsets(next_object);
+                if (const auto object = get_valid_object(item); object != nullptr) {
+                    const auto next_object = find_next_initialized_object(result, 1);
+                    object->update_offsets(next_object);
                 }
             }
         } catch(...) {
@@ -587,9 +601,13 @@ FUObjectArray* FUObjectArray::get() try {
                 continue;
             }
 
-            const auto obj = item->get_object();
+            const auto obj = get_valid_object(item);
 
             if (obj == nullptr) {
+                continue;
+            }
+
+            if (obj->has_uninitialized_native_name()) {
                 continue;
             }
 
@@ -617,9 +635,13 @@ FUObjectArray* FUObjectArray::get() try {
                     continue;
                 }
 
-                const auto obj = item->get_object();
+                const auto obj = get_valid_object(item);
 
                 if (obj == nullptr) {
+                    continue;
+                }
+
+                if (obj->has_uninitialized_native_name()) {
                     continue;
                 }
 
@@ -734,7 +756,7 @@ FUObjectArray* FUObjectArray::get() try {
                 continue;
             }
             
-            const auto obj = (sdk::UObject*)item->get_object();
+            const auto obj = (sdk::UObject*)get_valid_object(item);
 
             if (obj == nullptr) {
                 continue;

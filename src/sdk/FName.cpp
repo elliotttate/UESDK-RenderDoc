@@ -70,24 +70,6 @@ namespace detail {
 std::optional<uintptr_t> s_init_name_pool{};
 std::optional<uintptr_t> s_name_pool{};
 
-bool safe_call_to_string(FName::ToStringFn fn, const FName* self, TArray<wchar_t>* out) {
-#if defined(_MSC_VER)
-    __try {
-        fn(self, out);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-#else
-    try {
-        fn(self, out);
-        return true;
-    } catch (...) {
-        return false;
-    }
-#endif
-}
-
 std::optional<FName::ConstructorFn> get_constructor_from_candidate(std::wstring_view module_candidate, std::wstring_view str_candidate) try {
     ZoneScopedN("sdk::detail::get_constructor_from_candidate");
     SPDLOG_INFO("FName::get_constructor_from_candidate: str_candidate={}", utility::narrow(str_candidate.data()));
@@ -575,12 +557,25 @@ std::wstring FName::to_string() const {
     const auto fn = *to_string;
     TArray<wchar_t> buffer{};
 
+    if (this->a1 < 0 || this->a2 < 0) {
+        return std::wstring{};
+    }
+
     if (detail::s_init_name_pool && detail::s_name_pool) {
         try {
             const auto** blocks = (const uint8_t**)((uintptr_t)*detail::s_name_pool + (sizeof(void*) * 2));
 
-            const auto block_index = this->a1 >> 16;
-            const auto offset = this->a1 & ((1 << 16) - 1);
+            if (blocks == nullptr || IsBadReadPtr(blocks, sizeof(void*))) {
+                return std::wstring{};
+            }
+
+            const auto comparison_index = (uint32_t)this->a1;
+            const auto block_index = comparison_index >> 16;
+            const auto offset = comparison_index & ((1 << 16) - 1);
+
+            if (block_index > (1 << 13)) {
+                return std::wstring{};
+            }
 
             // Case preserving not supported atm
             struct FNameEntryHeader {
@@ -599,6 +594,11 @@ std::wstring FName::to_string() const {
             };
 
             const auto block = blocks[block_index];
+
+            if (block == nullptr || IsBadReadPtr(block + (2 * offset), sizeof(uint16_t))) {
+                return std::wstring{};
+            }
+
             const auto name_entry = (FNameEntry*)(block + 2 * offset);
 
             const auto len = std::min<uint32_t>(name_entry->header.len, 1024);
@@ -630,16 +630,11 @@ std::wstring FName::to_string() const {
         }
     } else {
         // The usual non-inlined version
-        if (!detail::safe_call_to_string(fn, this, &buffer)) {
-            return std::wstring{};
-        }
+        fn(this, &buffer);
     }
 
-    if (buffer.data != nullptr && buffer.count > 0 && buffer.count <= 0x4000) {
-        const auto size = static_cast<size_t>(buffer.count) * sizeof(wchar_t);
-        if (!IsBadReadPtr((void*)buffer.data, size)) {
-            return std::wstring{buffer.data, buffer.data + buffer.count};
-        }
+    if (buffer.data != nullptr && buffer.count > 0) {
+        return buffer.data;
     }
 
     return std::wstring{};
