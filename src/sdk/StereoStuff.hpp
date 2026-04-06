@@ -96,6 +96,9 @@ struct FIntRect {
     int32_t bounds[4];
 };
 
+template<typename T>
+struct TArray;
+
 // 4.24+ or so only has the NeedReAllocateShadingRateTexture function.
 struct IStereoRenderTargetManager {
     virtual bool ShouldUseSeparateRenderTarget() const = 0;
@@ -111,10 +114,16 @@ struct IStereoRenderTargetManager {
         return false;
     }
 
-    // On 5.1 there is a GetActualColorSwapchainFormat virtual here
-    // however it might not be necessary to add it because we don't actually
-    // use the below two functions.
-    
+    virtual bool AllocateRenderTargetTextures(uint32_t SizeX, uint32_t SizeY, uint8_t Format, uint32_t NumLayers,
+        ETextureCreateFlags Flags, ETextureCreateFlags TargetableTextureFlags, TArray<FTexture2DRHIRef>& OutTargetableTextures,
+        TArray<FTexture2DRHIRef>& OutShaderResourceTextures, uint32_t NumSamples = 1) {
+        return false;
+    }
+
+    virtual uint8_t GetActualColorSwapchainFormat() const { return 0; }
+    virtual int32_t AcquireColorTexture() { return -1; }
+    virtual int32_t AcquireDepthTexture() { return -1; }
+
     virtual bool AllocateDepthTexture(uint32_t Index, uint32_t SizeX, uint32_t SizeY, uint8_t Format, uint32_t NumMips,
         ETextureCreateFlags Flags, ETextureCreateFlags TargetableTextureFlags, FTexture2DRHIRef& OutTargetableTexture,
         FTexture2DRHIRef& OutShaderResourceTexture, uint32_t NumSamples = 1) {

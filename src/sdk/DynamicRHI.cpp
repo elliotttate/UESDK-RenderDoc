@@ -2,12 +2,48 @@
 #include <spdlog/spdlog.h>
 
 #include <utility/Scan.hpp>
+#include <utility/Module.hpp>
 
 #include "EngineModule.hpp"
 
 #include "DynamicRHI.hpp"
 
 namespace sdk {
+namespace {
+using RHICreateTexture2DRenderThreadFn = void (*)(
+    FDynamicRHI*,
+    FTexture2DRHIRef*,
+    uintptr_t,
+    uint32_t,
+    uint32_t,
+    uint8_t,
+    uint32_t,
+    uint32_t,
+    ETextureCreateFlags,
+    void*);
+
+bool call_create_texture_2d(
+    FDynamicRHI* dynamic_rhi,
+    RHICreateTexture2DRenderThreadFn fn,
+    FTexture2DRHIRef* out,
+    uintptr_t command_list,
+    uint32_t w,
+    uint32_t h,
+    uint8_t format,
+    uint32_t mips,
+    uint32_t samples,
+    ETextureCreateFlags flags,
+    void* create_info)
+{
+    __try {
+        fn(dynamic_rhi, out, command_list, w, h, format, mips, samples, flags, create_info);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+}
+
 FDynamicRHI* FDynamicRHI::get() {
     static FDynamicRHI** instance = []() -> FDynamicRHI** {
         SPDLOG_INFO("Searching for FDynamicRHI instance...");
@@ -84,6 +120,39 @@ FDynamicRHI::create_texture_2d(
     ETextureCreateFlags flags,
     FCreateInfo& create_info) 
 {
-    return nullptr; // TODO
+    auto out = std::make_unique<FTexture2DRHIRef>();
+
+    if (this == nullptr || command_list == 0) {
+        SPDLOG_ERROR("FDynamicRHI::create_texture_2d called with invalid state");
+        return nullptr;
+    }
+
+    constexpr size_t create_texture_2d_vtable_index = 178;
+
+    auto* vtable = *reinterpret_cast<RHICreateTexture2DRenderThreadFn**>(this);
+
+    if (vtable == nullptr || vtable[create_texture_2d_vtable_index] == nullptr) {
+        SPDLOG_ERROR("FDynamicRHI::create_texture_2d could not resolve the RHICreateTexture2D vtable entry");
+        return nullptr;
+    }
+
+    const auto fn = vtable[create_texture_2d_vtable_index];
+
+    if (!utility::get_module_within((uintptr_t)fn).has_value()) {
+        SPDLOG_ERROR("FDynamicRHI::create_texture_2d rejected invalid vtable entry {:x}", (uintptr_t)fn);
+        return nullptr;
+    }
+
+    if (!call_create_texture_2d(this, fn, out.get(), command_list, w, h, format, mips, samples, flags, &create_info)) {
+        SPDLOG_ERROR("FDynamicRHI::create_texture_2d threw while creating [{}x{}]", w, h);
+        return nullptr;
+    }
+
+    if (out->texture == nullptr) {
+        SPDLOG_ERROR("FDynamicRHI::create_texture_2d returned a null texture");
+        return nullptr;
+    }
+
+    return out;
 }
 }
