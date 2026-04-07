@@ -1,6 +1,11 @@
 #pragma once
 
+#include <optional>
+#include <string>
 #include <string_view>
+
+#include <nlohmann/json.hpp>
+#include <windows.h>
 
 // Utility functions that don't seem necessary to put into kananlib
 // because of the very specific use cases they're used for
@@ -20,4 +25,10 @@ bool check_file_version(uint32_t ms, uint32_t ls);
 
 std::optional<std::wstring> search_for_version(const std::string& input);
 std::optional<std::wstring> search_for_version(HMODULE h);
+
+namespace discovery_cache {
+std::optional<nlohmann::json> load_entry(std::string_view key, HMODULE module);
+void save_entry(std::string_view key, HMODULE module, const nlohmann::json& payload);
+void invalidate_entry(std::string_view key);
+}
 }

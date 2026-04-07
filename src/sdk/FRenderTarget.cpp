@@ -3,13 +3,95 @@
 #include <Windows.h>
 
 #include <utility/Scan.hpp>
+#include <utility/Module.hpp>
 
+#include "Utility.hpp"
 #include "FRenderTarget.hpp"
 
 namespace sdk {
 void FRenderTarget::update_offsets(const FRenderTarget* rt) {
+    if (rt != nullptr && (!s_display_gamma_index || !s_get_render_target_texture_index)) {
+        const auto vtable = *(uintptr_t**)rt;
+        const auto module = vtable != nullptr ? utility::get_module_within(vtable).value_or(nullptr) : nullptr;
+
+        if (module != nullptr) {
+            if (const auto cached = discovery_cache::load_entry("frendertarget_vtable_indices", module)) {
+                const auto display_gamma_index = cached->value("display_gamma_index", UINT32_MAX);
+                const auto render_target_texture_index = cached->value("render_target_texture_index", UINT32_MAX);
+
+                auto validate_display_gamma_index = [&](uint32_t index) {
+                    if (index < 2 || index > 6) {
+                        return false;
+                    }
+
+                    using GenericFloatFn = float (*)(const FRenderTarget*, void* rdx, void* r8, void* r9);
+                    const auto fn = (*(GenericFloatFn**)rt)[index];
+
+                    if (fn == nullptr || IsBadReadPtr(fn, sizeof(void*))) {
+                        return false;
+                    }
+
+                    try {
+                        uint8_t garbage_data[0x100]{};
+                        const auto value = fn(rt, garbage_data, garbage_data, garbage_data);
+                        return value > 0.0f && value <= 5.0f;
+                    } catch (...) {
+                        return false;
+                    }
+                };
+
+                auto validate_rt_texture_index = [&](uint32_t index) {
+                    if (index < 1 || index > 6) {
+                        return false;
+                    }
+
+                    const auto fn = (*(uintptr_t**)rt)[index];
+
+                    if (fn == 0 || IsBadReadPtr((void*)fn, sizeof(void*))) {
+                        return false;
+                    }
+
+                    const auto decoded = utility::decode_one((uint8_t*)fn);
+
+                    if (!decoded) {
+                        return false;
+                    }
+
+                    return std::string_view{decoded->Mnemonic}.starts_with("LEA") &&
+                           decoded->Operands[0].Type == ND_OP_REG &&
+                           decoded->Operands[0].Info.Register.Reg == NDR_RAX &&
+                           decoded->Operands[1].Type == ND_OP_MEM &&
+                           decoded->Operands[1].Info.Memory.HasBase &&
+                           decoded->Operands[1].Info.Memory.Base == NDR_RCX &&
+                           decoded->Operands[1].Info.Memory.HasDisp;
+                };
+
+                if (validate_display_gamma_index(display_gamma_index) && validate_rt_texture_index(render_target_texture_index)) {
+                    s_display_gamma_index = display_gamma_index;
+                    s_get_render_target_texture_index = render_target_texture_index;
+                    SPDLOG_INFO("Reused cached FRenderTarget vtable indices");
+                    return;
+                }
+
+                discovery_cache::invalidate_entry("frendertarget_vtable_indices");
+            }
+        }
+    }
+
     update_get_display_gamma_index(rt);
     update_get_render_target_texture_index(rt);
+
+    if (rt != nullptr && s_display_gamma_index && s_get_render_target_texture_index) {
+        const auto vtable = *(uintptr_t**)rt;
+        const auto module = vtable != nullptr ? utility::get_module_within(vtable).value_or(nullptr) : nullptr;
+
+        if (module != nullptr) {
+            discovery_cache::save_entry("frendertarget_vtable_indices", module, {
+                {"display_gamma_index", *s_display_gamma_index},
+                {"render_target_texture_index", *s_get_render_target_texture_index}
+            });
+        }
+    }
 }
 
 bool FRenderTarget::update_get_display_gamma_index(const FRenderTarget* rt) {

@@ -3,21 +3,18 @@
 
 #include <spdlog/spdlog.h>
 
+#include "Utility.hpp"
 #include "FScene.hpp"
 
 namespace sdk {
 bool FScene::update_offsets(FScene* scene) {
-    if (s_attempted_update) {
-        return true;
-    }
-
     if (scene == nullptr) {
         return false;
     }
 
-    s_attempted_update = true;
-
-    SPDLOG_INFO("[FScene] Attempting to find offsets for FScene");
+    if (s_attempted_update && s_frame_count_offset.has_value()) {
+        return true;
+    }
 
     if (IsBadReadPtr(scene, sizeof(void*))) {
         SPDLOG_ERROR("[FScene] Invalid scene pointer");
@@ -25,6 +22,66 @@ bool FScene::update_offsets(FScene* scene) {
     }
 
     s_vtable = *(uintptr_t*)scene;
+    const auto module = utility::get_module_within((void*)*s_vtable).value_or(nullptr);
+
+    auto validate_cached_offsets = [&](uint32_t start_frame_index, uint32_t increment_index, uint32_t get_frame_index, uint32_t frame_count_offset) {
+        if (start_frame_index >= 200 || increment_index >= 200 || get_frame_index >= 200 || frame_count_offset == 0 || frame_count_offset > 0x2000) {
+            return false;
+        }
+
+        const auto vtable = *(uintptr_t**)scene;
+
+        for (const auto index : {start_frame_index, increment_index, get_frame_index}) {
+            const auto fn = vtable[index];
+
+            if (fn == 0 || IsBadReadPtr((void*)fn, sizeof(void*))) {
+                return false;
+            }
+
+            const auto fn_module = utility::get_module_within(fn).value_or(nullptr);
+
+            if (module != nullptr && fn_module != module) {
+                return false;
+            }
+        }
+
+        try {
+            [[maybe_unused]] const auto current_frame_count = *(uint32_t*)((uintptr_t)scene + frame_count_offset);
+        } catch (...) {
+            return false;
+        }
+
+        return true;
+    };
+
+    if (!s_frame_count_offset && module != nullptr) {
+        if (const auto cached = discovery_cache::load_entry("fscene_offsets", module)) {
+            const auto start_frame_index = cached->value("start_frame_vtable_index", UINT32_MAX);
+            const auto increment_index = cached->value("increment_frame_count_vtable_index", UINT32_MAX);
+            const auto get_frame_index = cached->value("get_frame_count_vtable_index", UINT32_MAX);
+            const auto frame_count_offset = cached->value("frame_count_offset", UINT32_MAX);
+
+            if (validate_cached_offsets(start_frame_index, increment_index, get_frame_index, frame_count_offset)) {
+                s_start_frame_vtable_index = start_frame_index;
+                s_increment_frame_count_vtable_index = increment_index;
+                s_get_frame_count_vtable_index = get_frame_index;
+                s_frame_count_offset = frame_count_offset;
+                s_attempted_update = true;
+                SPDLOG_INFO("[FScene] Reused cached frame-count discovery");
+                return true;
+            }
+
+            discovery_cache::invalidate_entry("fscene_offsets");
+        }
+    }
+
+    if (s_attempted_update) {
+        return s_frame_count_offset.has_value();
+    }
+
+    s_attempted_update = true;
+
+    SPDLOG_INFO("[FScene] Attempting to find offsets for FScene");
     SPDLOG_INFO("[FScene] Vtable: 0x{:x}", *s_vtable);
 
     std::optional<uint32_t> last_potential{};
@@ -52,12 +109,12 @@ bool FScene::update_offsets(FScene* scene) {
         const auto potential_fn = (*(uintptr_t**)scene)[i];
 
         if (potential_fn == 0 || IsBadReadPtr((void*)potential_fn, sizeof(void*))) {
-            SPDLOG_INFO("[FScene] Reached end of vtable at index {}", i);
+            SPDLOG_DEBUG("[FScene] Reached end of vtable at index {}", i);
             break;
         }
 
         if (!utility::get_module_within(potential_fn)) {
-            SPDLOG_INFO("[FScene] Reached end of vtable at index {}", i);
+            SPDLOG_DEBUG("[FScene] Reached end of vtable at index {}", i);
             break;
         }
 
@@ -82,7 +139,7 @@ bool FScene::update_offsets(FScene* scene) {
 
             auto& instr = ctx.instrux;
 
-            SPDLOG_INFO("Found INC at {:x} ({}): Type={}, HasBase={}, Base={}, HasDisp={}, Disp={:x}",
+            SPDLOG_DEBUG("Found INC at {:x} ({}): Type={}, HasBase={}, Base={}, HasDisp={}, Disp={:x}",
                 (uintptr_t)ctx.addr,
                 i,
                 (uint32_t)instr.Operands[0].Type,
@@ -102,7 +159,7 @@ bool FScene::update_offsets(FScene* scene) {
             }
 
             if (!potential) {
-                SPDLOG_INFO("[FScene] Found a potential increment frame count instruction at 0x{:x}, index {}", ctx.addr, i);
+                SPDLOG_DEBUG("[FScene] Found a potential increment frame count instruction at 0x{:x}, index {}", ctx.addr, i);
                 potential = i;
                 potential_instr = instr;
 
@@ -130,6 +187,15 @@ bool FScene::update_offsets(FScene* scene) {
     if (!s_increment_frame_count_vtable_index.has_value()) {
         SPDLOG_ERROR("[FScene] Failed to find increment frame count vtable index");
         return false;
+    }
+
+    if (module != nullptr && s_start_frame_vtable_index && s_increment_frame_count_vtable_index && s_get_frame_count_vtable_index && s_frame_count_offset) {
+        discovery_cache::save_entry("fscene_offsets", module, {
+            {"start_frame_vtable_index", *s_start_frame_vtable_index},
+            {"increment_frame_count_vtable_index", *s_increment_frame_count_vtable_index},
+            {"get_frame_count_vtable_index", *s_get_frame_count_vtable_index},
+            {"frame_count_offset", *s_frame_count_offset}
+        });
     }
 
     return true;

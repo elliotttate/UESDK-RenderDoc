@@ -118,6 +118,24 @@ std::optional<uintptr_t> FSceneView::get_constructor_address() {
             return std::nullopt;
         }
 
+        if (const auto cached = discovery_cache::load_entry("fsceneview_constructor", module)) {
+            const auto rva = cached->value("rva", UINT32_MAX);
+
+            if (rva != UINT32_MAX) {
+                const auto candidate = (uintptr_t)module + rva;
+
+                if (!IsBadReadPtr((void*)candidate, sizeof(void*)) &&
+                    utility::get_module_within(candidate).value_or(nullptr) == module &&
+                    utility::decode_one((uint8_t*)candidate).has_value())
+                {
+                    SPDLOG_INFO("[FSceneView] Reused cached constructor at 0x{:x}", candidate);
+                    return candidate;
+                }
+            }
+
+            discovery_cache::invalidate_entry("fsceneview_constructor");
+        }
+
         // We need to find the string references "vr.InstancedStereo" and "r.TranslucentSortPolicy"
         // These two strings will reside together within the same function (the constructor)
         // ADDENDUM: We are only finding the references for "r.TranslucentSortPolicy" now
@@ -135,7 +153,7 @@ std::optional<uintptr_t> FSceneView::get_constructor_address() {
         std::vector<uintptr_t> translucent_string_refs{};
 
         for (const auto& translucent_string : translucent_strings) {
-            SPDLOG_INFO("[FSceneView] Found r.TranslucentSortPolicy string at 0x{:x}", translucent_string);
+            SPDLOG_DEBUG("[FSceneView] Found r.TranslucentSortPolicy string at 0x{:x}", translucent_string);
 
             const auto translucent_string_refs_ = utility::scan_displacement_references(module, translucent_string);
 
@@ -151,7 +169,7 @@ std::optional<uintptr_t> FSceneView::get_constructor_address() {
         std::vector<uintptr_t> translucent_functions{};
 
         for (const auto& translucent_ref : translucent_string_refs) {
-            SPDLOG_INFO("[FSceneView] Found r.TranslucentSortPolicy reference at 0x{:x}", translucent_ref);
+            SPDLOG_DEBUG("[FSceneView] Found r.TranslucentSortPolicy reference at 0x{:x}", translucent_ref);
 
             const auto translucent_func = utility::find_function_start_with_call(translucent_ref);
 
@@ -228,8 +246,8 @@ std::optional<uintptr_t> FSceneView::get_constructor_address() {
                             return false;
                         });
 
-                        SPDLOG_INFO("[FSceneView] Found correct displacement at 0x{:x}", ip);
-                        SPDLOG_INFO("[FSceneView] Found {} references to potential FSceneView constructor at 0x{:x}", ref.refcount, translucent_function);
+                        SPDLOG_DEBUG("[FSceneView] Found correct displacement at 0x{:x}", ip);
+                        SPDLOG_DEBUG("[FSceneView] Found {} references to potential FSceneView constructor at 0x{:x}", ref.refcount, translucent_function);
 
                         is_correct_function = true;
                         correct_functions.push_back(ref);
@@ -243,7 +261,7 @@ std::optional<uintptr_t> FSceneView::get_constructor_address() {
             });
 
             if (is_correct_function) {
-                SPDLOG_INFO("[FSceneView] Found potential FSceneView constructor at 0x{:x}", translucent_function);
+                SPDLOG_DEBUG("[FSceneView] Found potential FSceneView constructor at 0x{:x}", translucent_function);
             }
         }
 
@@ -254,6 +272,9 @@ std::optional<uintptr_t> FSceneView::get_constructor_address() {
 
         if (!correct_functions.empty()) {
             SPDLOG_INFO("[FSceneView] Found FSceneView constructor at 0x{:x}", correct_functions[0].fn);
+            discovery_cache::save_entry("fsceneview_constructor", module, {
+                {"rva", (uint32_t)(correct_functions[0].fn - (uintptr_t)module)}
+            });
             return correct_functions[0].fn;
         }
 
