@@ -110,7 +110,7 @@ void FSceneView::constructor(const FSceneViewInitOptions* options) {
 
 std::optional<uintptr_t> FSceneView::get_constructor_address() {
     static auto fn_addr = []() -> std::optional<uintptr_t> {
-        SPDLOG_INFO("Searching for FSceneView constructor...");
+        SPDLOG_DEBUG("Searching for FSceneView constructor...");
 
         const auto module = sdk::get_ue_module(L"Engine");
 
@@ -128,7 +128,7 @@ std::optional<uintptr_t> FSceneView::get_constructor_address() {
                     utility::get_module_within(candidate).value_or(nullptr) == module &&
                     utility::decode_one((uint8_t*)candidate).has_value())
                 {
-                    SPDLOG_INFO("[FSceneView] Reused cached constructor at 0x{:x}", candidate);
+                    SPDLOG_DEBUG("[FSceneView] Reused cached constructor at 0x{:x}", candidate);
                     return candidate;
                 }
             }
@@ -148,7 +148,7 @@ std::optional<uintptr_t> FSceneView::get_constructor_address() {
             return std::nullopt;
         }
 
-        SPDLOG_INFO("[FSceneView] Found string references for FSceneView constructor");
+        SPDLOG_DEBUG("[FSceneView] Found string references for FSceneView constructor");
 
         std::vector<uintptr_t> translucent_string_refs{};
 

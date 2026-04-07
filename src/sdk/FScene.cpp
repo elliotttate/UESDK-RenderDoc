@@ -67,7 +67,7 @@ bool FScene::update_offsets(FScene* scene) {
                 s_get_frame_count_vtable_index = get_frame_index;
                 s_frame_count_offset = frame_count_offset;
                 s_attempted_update = true;
-                SPDLOG_INFO("[FScene] Reused cached frame-count discovery");
+                SPDLOG_DEBUG("[FScene] Reused cached frame-count discovery");
                 return true;
             }
 
@@ -81,8 +81,8 @@ bool FScene::update_offsets(FScene* scene) {
 
     s_attempted_update = true;
 
-    SPDLOG_INFO("[FScene] Attempting to find offsets for FScene");
-    SPDLOG_INFO("[FScene] Vtable: 0x{:x}", *s_vtable);
+    SPDLOG_DEBUG("[FScene] Attempting to find offsets for FScene");
+    SPDLOG_DEBUG("[FScene] Vtable: 0x{:x}", *s_vtable);
 
     std::optional<uint32_t> last_potential{};
     std::optional<INSTRUX> last_potential_instr{};
