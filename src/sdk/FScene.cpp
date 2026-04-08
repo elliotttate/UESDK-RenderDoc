@@ -25,7 +25,10 @@ bool FScene::update_offsets(FScene* scene) {
     const auto module = utility::get_module_within((void*)*s_vtable).value_or(nullptr);
 
     auto validate_cached_offsets = [&](uint32_t start_frame_index, uint32_t increment_index, uint32_t get_frame_index, uint32_t frame_count_offset) {
-        if (start_frame_index >= 200 || increment_index >= 200 || get_frame_index >= 200 || frame_count_offset == 0 || frame_count_offset > 0x2000) {
+        // UE 5.7 titles can place FScene's frame count much deeper in the object than older builds.
+        // The read/provenance checks below are the real safety checks, so keep the coarse upper bound wide enough
+        // to accept valid 5.7 layouts like TQ2's 0x5040 offset.
+        if (start_frame_index >= 200 || increment_index >= 200 || get_frame_index >= 200 || frame_count_offset == 0 || frame_count_offset > 0x10000) {
             return false;
         }
 

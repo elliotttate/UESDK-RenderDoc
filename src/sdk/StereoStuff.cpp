@@ -6,6 +6,7 @@
 #include <utility/Module.hpp>
 #include <tracy/Tracy.hpp>
 
+#include "Utility.hpp"
 #include "StereoStuff.hpp"
 
 // The first pointer returned that we run into
@@ -30,6 +31,101 @@ void* FRHITexture::get_native_resource() const {
             SPDLOG_INFO(" Vtable: {:x} (rel {:x})", (uintptr_t)vtable, (uintptr_t)vtable - (uintptr_t)*vtable_module);
         } else {
             SPDLOG_INFO(" Vtable: {:x} (could not detect module)", (uintptr_t)vtable);
+        }
+
+        auto is_vtable_d3d = [](std::string_view module_path_lower) {
+            return module_path_lower.ends_with("d3d11.dll") || 
+            module_path_lower.ends_with("d3d12.dll") || 
+            module_path_lower.ends_with("d3d12core.dll") ||
+            module_path_lower.ends_with("dxgi.dll") ||
+            module_path_lower.ends_with("d3d12sdklayers.dll") ||
+            module_path_lower.ends_with("d3d11_1sdklayers.dll") ||
+            module_path_lower.ends_with("d3d11_2sdklayers.dll") ||
+            module_path_lower.ends_with("d3d11_3sdklayers.dll") ||
+            module_path_lower.ends_with("d3d11on12.dll");
+        };
+
+        auto validate_cached_candidate = [&](size_t index, std::optional<uintptr_t> wrapper_offset) -> bool {
+            if (index < 2 || index >= 15) {
+                return false;
+            }
+
+            const auto func = vtable[index];
+
+            if (func == nullptr || IsBadReadPtr(func, 1)) {
+                return false;
+            }
+
+            uint8_t filler_data[0x100]{};
+            void* potential_resource = nullptr;
+
+            try {
+                potential_resource = func(tex, &filler_data);
+            } catch (...) {
+                return false;
+            }
+
+            if (potential_resource == nullptr || IsBadReadPtr(potential_resource, sizeof(void*))) {
+                return false;
+            }
+
+            auto verify_resource = [&](void* resource) {
+                if (resource == nullptr || IsBadReadPtr(resource, sizeof(void*))) {
+                    return false;
+                }
+
+                const auto potential_vtable = *(void**)resource;
+
+                if (potential_vtable == nullptr || IsBadReadPtr(potential_vtable, sizeof(void*))) {
+                    return false;
+                }
+
+                const auto module_within = utility::get_module_within(potential_vtable);
+
+                if (!module_within) {
+                    return false;
+                }
+
+                const auto module_path = utility::get_module_path(*module_within);
+
+                if (!module_path) {
+                    return false;
+                }
+
+                auto module_path_lower = std::string(*module_path);
+                std::transform(module_path_lower.begin(), module_path_lower.end(), module_path_lower.begin(), ::tolower);
+                return is_vtable_d3d(module_path_lower);
+            };
+
+            if (!wrapper_offset.has_value()) {
+                return verify_resource(potential_resource);
+            }
+
+            if (*wrapper_offset == 0 || *wrapper_offset > 0x30) {
+                return false;
+            }
+
+            const auto nested_resource = *(void**)((uintptr_t)potential_resource + *wrapper_offset);
+            return verify_resource(nested_resource);
+        };
+
+        if (vtable_module != nullptr) {
+            if (const auto cached = sdk::discovery_cache::load_entry("frhitexture_get_native_resource", *vtable_module)) {
+                const auto cached_index = cached->value("vtable_index", UINT32_MAX);
+                std::optional<uintptr_t> cached_wrapper_offset{};
+
+                if (cached->contains("wrapper_offset")) {
+                    cached_wrapper_offset = cached->value("wrapper_offset", 0u);
+                }
+
+                if (validate_cached_candidate(cached_index, cached_wrapper_offset)) {
+                    offset_to_resource = cached_wrapper_offset;
+                    SPDLOG_DEBUG(" Reused cached vtable index {} for FRHITexture::GetNativeResource", cached_index);
+                    return cached_index;
+                }
+
+                sdk::discovery_cache::invalidate_entry("frhitexture_get_native_resource");
+            }
         }
 
         std::optional<int> first_index_that_wasnt_self{};
@@ -108,21 +204,16 @@ void* FRHITexture::get_native_resource() const {
             SPDLOG_INFO(" Function at {} returned a pointer with a vtable in {}", i, *module_path);
             SPDLOG_INFO(" vtable: {:x} (rel {:x})", (uintptr_t)potential_vtable, (uintptr_t)potential_vtable - (uintptr_t)*module_within);
 
-            auto is_vtable_d3d = [](std::string_view module_path_lower) {
-                return module_path_lower.ends_with("d3d11.dll") || 
-                module_path_lower.ends_with("d3d12.dll") || 
-                module_path_lower.ends_with("d3d12core.dll") ||
-                module_path_lower.ends_with("dxgi.dll") ||
-                module_path_lower.ends_with("d3d12sdklayers.dll") ||
-                module_path_lower.ends_with("d3d11_1sdklayers.dll") ||
-                module_path_lower.ends_with("d3d11_2sdklayers.dll") ||
-                module_path_lower.ends_with("d3d11_3sdklayers.dll") ||
-                module_path_lower.ends_with("d3d11on12.dll");
-            };
-
             // Standard path for semi-newer UE versions
             if (is_vtable_d3d(module_path_lower)) {
                 SPDLOG_INFO(" Found vtable index {} for FRHITexture::GetNativeResource", i);
+
+                if (vtable_module != nullptr) {
+                    sdk::discovery_cache::save_entry("frhitexture_get_native_resource", *vtable_module, {
+                        {"vtable_index", i}
+                    });
+                }
+
                 return i;
             }
 
@@ -166,6 +257,14 @@ void* FRHITexture::get_native_resource() const {
                     SPDLOG_INFO(" Found vtable index {} for FRHITexture::GetNativeResource", i);
                     SPDLOG_INFO(" Old UE detected, offset to resource within wrapper: {}", offset);
                     offset_to_resource = offset;
+
+                    if (vtable_module != nullptr) {
+                        sdk::discovery_cache::save_entry("frhitexture_get_native_resource", *vtable_module, {
+                            {"vtable_index", i},
+                            {"wrapper_offset", offset}
+                        });
+                    }
+
                     return i;
                 }
             }
