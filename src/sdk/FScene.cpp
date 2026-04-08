@@ -8,6 +8,14 @@
 
 namespace sdk {
 bool FScene::update_offsets(FScene* scene) {
+    enum class CacheValidationResult {
+        Valid,
+        StructuralMismatch,
+        TransientFailure,
+    };
+
+    static uint32_t s_cached_retry_count{};
+
     if (scene == nullptr) {
         return false;
     }
@@ -29,7 +37,7 @@ bool FScene::update_offsets(FScene* scene) {
         // The read/provenance checks below are the real safety checks, so keep the coarse upper bound wide enough
         // to accept valid 5.7 layouts like TQ2's 0x5040 offset.
         if (start_frame_index >= 200 || increment_index >= 200 || get_frame_index >= 200 || frame_count_offset == 0 || frame_count_offset > 0x10000) {
-            return false;
+            return CacheValidationResult::StructuralMismatch;
         }
 
         const auto vtable = *(uintptr_t**)scene;
@@ -38,23 +46,23 @@ bool FScene::update_offsets(FScene* scene) {
             const auto fn = vtable[index];
 
             if (fn == 0 || IsBadReadPtr((void*)fn, sizeof(void*))) {
-                return false;
+                return CacheValidationResult::TransientFailure;
             }
 
             const auto fn_module = utility::get_module_within(fn).value_or(nullptr);
 
             if (module != nullptr && fn_module != module) {
-                return false;
+                return CacheValidationResult::StructuralMismatch;
             }
         }
 
         try {
             [[maybe_unused]] const auto current_frame_count = *(uint32_t*)((uintptr_t)scene + frame_count_offset);
         } catch (...) {
-            return false;
+            return CacheValidationResult::TransientFailure;
         }
 
-        return true;
+        return CacheValidationResult::Valid;
     };
 
     if (!s_frame_count_offset && module != nullptr) {
@@ -64,17 +72,31 @@ bool FScene::update_offsets(FScene* scene) {
             const auto get_frame_index = cached->value("get_frame_count_vtable_index", UINT32_MAX);
             const auto frame_count_offset = cached->value("frame_count_offset", UINT32_MAX);
 
-            if (validate_cached_offsets(start_frame_index, increment_index, get_frame_index, frame_count_offset)) {
+            switch (validate_cached_offsets(start_frame_index, increment_index, get_frame_index, frame_count_offset)) {
+            case CacheValidationResult::Valid:
                 s_start_frame_vtable_index = start_frame_index;
                 s_increment_frame_count_vtable_index = increment_index;
                 s_get_frame_count_vtable_index = get_frame_index;
                 s_frame_count_offset = frame_count_offset;
                 s_attempted_update = true;
+                s_cached_retry_count = 0;
                 SPDLOG_DEBUG("[FScene] Reused cached frame-count discovery");
                 return true;
-            }
+            case CacheValidationResult::TransientFailure:
+                ++s_cached_retry_count;
+                if (s_cached_retry_count <= 8) {
+                    SPDLOG_DEBUG("[FScene] Deferred cached frame-count reuse attempt {} due to transient validation failure", s_cached_retry_count);
+                    return false;
+                }
 
-            discovery_cache::invalidate_entry("fscene_offsets");
+                SPDLOG_DEBUG("[FScene] Falling back to live FScene scan after {} transient cached validation failures", s_cached_retry_count);
+                s_cached_retry_count = 0;
+                break;
+            case CacheValidationResult::StructuralMismatch:
+                s_cached_retry_count = 0;
+                discovery_cache::invalidate_entry("fscene_offsets");
+                break;
+            }
         }
     }
 
