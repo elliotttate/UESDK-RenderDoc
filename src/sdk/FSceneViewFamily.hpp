@@ -15,6 +15,15 @@ class FSceneInterface;
 class FSceneViewFamily {
 public:
     static bool update_offsets(FSceneViewFamily* view_family, sdk::FRenderTarget* rt_in_family);
+    static bool has_offsets() {
+        return s_views_offset.has_value() && s_render_target_offset.has_value() && s_scene_interface_offset.has_value();
+    }
+
+    static void set_offsets(uint32_t views_offset, uint32_t render_target_offset, uint32_t scene_interface_offset) {
+        s_views_offset = views_offset;
+        s_render_target_offset = render_target_offset;
+        s_scene_interface_offset = scene_interface_offset;
+    }
 
     static void* get_vtable_ptr() {
         return s_vtable_ptr.has_value() ? (void*)*s_vtable_ptr : nullptr;

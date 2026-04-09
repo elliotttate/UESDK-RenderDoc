@@ -4,9 +4,143 @@
 
 #include "Utility.hpp"
 #include "FSceneViewFamily.hpp"
+#include "FSceneView.hpp"
 
 namespace sdk {
+namespace {
+bool is_valid_reflected_object(const void* ptr) {
+    if (ptr == nullptr || IsBadReadPtr(ptr, sizeof(void*))) {
+        return false;
+    }
+
+    const auto vtable = *(uintptr_t* const*)ptr;
+
+    if (vtable == nullptr || IsBadReadPtr(vtable, sizeof(void*))) {
+        return false;
+    }
+
+    const auto first_fn = vtable[0];
+
+    return first_fn != 0 && !IsBadReadPtr((void*)first_fn, sizeof(void*)) && utility::get_module_within((void*)first_fn).has_value();
+}
+
+bool has_sane_offset_ranges(uint32_t views_offset, uint32_t render_target_offset, uint32_t scene_interface_offset) {
+    if (views_offset >= 0x40 || render_target_offset >= 0x100 || scene_interface_offset >= 0x100) {
+        return false;
+    }
+
+    if (render_target_offset < views_offset || scene_interface_offset <= render_target_offset) {
+        return false;
+    }
+
+    return true;
+}
+
+bool validate_views_array(FSceneViewFamily* view_family, sdk::TArray<FSceneView*>* views, uint32_t max_count = 8) {
+    if (views == nullptr || views->data == nullptr || views->count == 0 || views->capacity == 0) {
+        return false;
+    }
+
+    if (views->count > max_count || views->capacity < views->count || IsBadReadPtr(views->data, sizeof(void*) * views->count)) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < views->count && i < 4; ++i) {
+        auto view = views->data[i];
+
+        if (view == nullptr || IsBadReadPtr(view, sizeof(void*)) || ((uintptr_t)view & 1) != 0) {
+            return false;
+        }
+
+        if (view->get_view_family() != view_family) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool validate_offsets(FSceneViewFamily* view_family, uint32_t views_offset, uint32_t render_target_offset, uint32_t scene_interface_offset, sdk::FRenderTarget* rt_in_family) {
+    if (!has_sane_offset_ranges(views_offset, render_target_offset, scene_interface_offset)) {
+        return false;
+    }
+
+    try {
+        auto views = (sdk::TArray<FSceneView*>*)((uintptr_t)view_family + views_offset);
+
+        if (!validate_views_array(view_family, views)) {
+            return false;
+        }
+
+        const auto all_views_offset = views_offset + (uint32_t)sizeof(sdk::TArray<FSceneView*>);
+        if (all_views_offset < render_target_offset) {
+            auto all_views = (sdk::TArray<FSceneView*>*)((uintptr_t)view_family + all_views_offset);
+
+            if (all_views == nullptr || all_views->data == nullptr || all_views->count < views->count || all_views->capacity < all_views->count ||
+                all_views->count > 16 || IsBadReadPtr(all_views->data, sizeof(void*) * all_views->count))
+            {
+                return false;
+            }
+
+            for (uint32_t i = 0; i < all_views->count && i < 4; ++i) {
+                auto view = all_views->data[i];
+
+                if (view == nullptr || IsBadReadPtr(view, sizeof(void*)) || view->get_view_family() != view_family) {
+                    return false;
+                }
+            }
+        }
+
+        const auto render_target = *(void**)((uintptr_t)view_family + render_target_offset);
+        if (rt_in_family != nullptr && render_target != rt_in_family) {
+            return false;
+        }
+
+        if (!is_valid_reflected_object(render_target)) {
+            return false;
+        }
+
+        const auto scene_interface = *(void**)((uintptr_t)view_family + scene_interface_offset);
+        if (!is_valid_reflected_object(scene_interface)) {
+            return false;
+        }
+    } catch (...) {
+        return false;
+    }
+
+    return true;
+}
+
+bool try_resolve_source_order_layout(FSceneViewFamily* view_family, sdk::FRenderTarget* rt_in_family, bool has_vtable) {
+    const auto base = has_vtable ? (uint32_t)sizeof(void*) : 0u;
+    const auto views_offset = base;
+    const auto render_target_offset = base + 0x28;
+    const auto scene_interface_offset = base + 0x38;
+
+    if (!validate_offsets(view_family, views_offset, render_target_offset, scene_interface_offset, rt_in_family)) {
+        return false;
+    }
+
+    FSceneViewFamily::set_offsets(views_offset, render_target_offset, scene_interface_offset);
+
+    SPDLOG_INFO("[FSceneViewFamily] Resolved offsets from source-order layout: views=0x{:x}, render_target=0x{:x}, scene=0x{:x}",
+        views_offset, render_target_offset, scene_interface_offset);
+
+    return true;
+}
+}
+
 bool FSceneViewFamily::update_offsets(FSceneViewFamily* view_family, sdk::FRenderTarget* rt_in_family) try {
+    if (s_views_offset && s_render_target_offset && s_scene_interface_offset &&
+        validate_offsets(view_family, *s_views_offset, *s_render_target_offset, *s_scene_interface_offset, rt_in_family))
+    {
+        if (rt_in_family != nullptr) {
+            s_attempted_update_with_rt = true;
+        }
+
+        return true;
+    }
+
     if (rt_in_family == nullptr) {
         if (s_attempted_update) {
             return true;
@@ -19,7 +153,7 @@ bool FSceneViewFamily::update_offsets(FSceneViewFamily* view_family, sdk::FRende
         return false;
     }
 
-    SPDLOG_INFO("[FSceneViewFamily] Attempting to find offsets for FSceneViewFamily");
+    SPDLOG_DEBUG("[FSceneViewFamily] Attempting to find offsets for FSceneViewFamily");
 
     if (IsBadReadPtr(view_family, sizeof(void*))) {
         SPDLOG_ERROR("[FSceneViewFamily] Invalid view family pointer");
@@ -37,63 +171,9 @@ bool FSceneViewFamily::update_offsets(FSceneViewFamily* view_family, sdk::FRende
     s_has_vtable = vtable_ptr_is_valid && vtable_first_fn_is_valid;
     s_vtable_ptr = s_has_vtable.value_or(false) ? (uintptr_t)vtable : 0;
 
-    SPDLOG_INFO("[FSceneViewFamily] Has vtable? {}", s_has_vtable.value_or(false));
+    SPDLOG_DEBUG("[FSceneViewFamily] Has vtable? {}", s_has_vtable.value_or(false));
 
     const auto module = utility::get_module_within((void*)vtable_first_fn).value_or(nullptr);
-
-    auto validate_cached_offsets = [&](uint32_t views_offset, uint32_t render_target_offset, uint32_t scene_interface_offset) {
-        if (views_offset >= 0x40 || render_target_offset >= 0x100 || scene_interface_offset >= 0x100 ||
-            render_target_offset < views_offset || scene_interface_offset <= render_target_offset)
-        {
-            return false;
-        }
-
-        try {
-            auto& potential_views = *(sdk::TArray<FSceneView*>*)((uintptr_t)view_family + views_offset);
-
-            if (potential_views.data == nullptr || potential_views.count == 0 || potential_views.capacity == 0 || IsBadReadPtr(potential_views.data, sizeof(void*))) {
-                return false;
-            }
-
-            if (potential_views.count > 4 || potential_views.capacity < potential_views.count) {
-                return false;
-            }
-
-            for (auto view : potential_views) {
-                if (view == nullptr || IsBadReadPtr(view, sizeof(void*)) || ((uintptr_t)view & 1) != 0) {
-                    return false;
-                }
-            }
-
-            const auto render_target = *(void**)((uintptr_t)view_family + render_target_offset);
-
-            if (render_target == nullptr || IsBadReadPtr(render_target, sizeof(void*))) {
-                return false;
-            }
-
-            const auto render_target_vtable = *(uintptr_t**)render_target;
-
-            if (render_target_vtable == nullptr || IsBadReadPtr(render_target_vtable, sizeof(void*)) || !utility::get_module_within(render_target_vtable).has_value()) {
-                return false;
-            }
-
-            const auto scene_interface = *(void**)((uintptr_t)view_family + scene_interface_offset);
-
-            if (scene_interface == nullptr || IsBadReadPtr(scene_interface, sizeof(void*))) {
-                return false;
-            }
-
-            const auto scene_interface_vtable = *(uintptr_t**)scene_interface;
-
-            if (scene_interface_vtable == nullptr || IsBadReadPtr(scene_interface_vtable, sizeof(void*)) || !utility::get_module_within(scene_interface_vtable).has_value()) {
-                return false;
-            }
-        } catch (...) {
-            return false;
-        }
-
-        return true;
-    };
 
     if (module != nullptr) {
         if (const auto cached = discovery_cache::load_entry("fsceneviewfamily_offsets", module)) {
@@ -101,15 +181,40 @@ bool FSceneViewFamily::update_offsets(FSceneViewFamily* view_family, sdk::FRende
             const auto render_target_offset = cached->value("render_target_offset", UINT32_MAX);
             const auto scene_interface_offset = cached->value("scene_interface_offset", UINT32_MAX);
 
-            if (validate_cached_offsets(views_offset, render_target_offset, scene_interface_offset)) {
+            if (has_sane_offset_ranges(views_offset, render_target_offset, scene_interface_offset) &&
+                validate_offsets(view_family, views_offset, render_target_offset, scene_interface_offset, rt_in_family))
+            {
                 s_views_offset = views_offset;
                 s_render_target_offset = render_target_offset;
                 s_scene_interface_offset = scene_interface_offset;
+
+                if (rt_in_family != nullptr) {
+                    s_attempted_update_with_rt = true;
+                }
+
                 return true;
             }
 
-            discovery_cache::invalidate_entry("fsceneviewfamily_offsets");
+            if (!has_sane_offset_ranges(views_offset, render_target_offset, scene_interface_offset)) {
+                discovery_cache::invalidate_entry("fsceneviewfamily_offsets");
+            }
         }
+    }
+
+    if (try_resolve_source_order_layout(view_family, rt_in_family, s_has_vtable.value_or(false))) {
+        if (rt_in_family != nullptr) {
+            s_attempted_update_with_rt = true;
+        }
+
+        if (module != nullptr) {
+            discovery_cache::save_entry("fsceneviewfamily_offsets", module, {
+                {"views_offset", *s_views_offset},
+                {"render_target_offset", *s_render_target_offset},
+                {"scene_interface_offset", *s_scene_interface_offset}
+            });
+        }
+
+        return true;
     }
 
     for (uint32_t i = s_has_vtable.value_or(false) ? (uint32_t)sizeof(void*) : 0; i < 0x30; i += sizeof(void*)) try {
@@ -224,6 +329,10 @@ bool FSceneViewFamily::update_offsets(FSceneViewFamily* view_family, sdk::FRende
             {"render_target_offset", *s_render_target_offset},
             {"scene_interface_offset", *s_scene_interface_offset}
         });
+    }
+
+    if (rt_in_family != nullptr && s_views_offset && s_render_target_offset && s_scene_interface_offset) {
+        s_attempted_update_with_rt = true;
     }
 
     return true;

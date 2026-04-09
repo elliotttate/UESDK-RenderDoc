@@ -102,6 +102,12 @@ using FSceneViewInitOptionsUE4 = FSceneViewInitOptionsT<float>;
 using FSceneViewInitOptionsUE5 = FSceneViewInitOptionsT<double>;
 
 struct FSceneView {
+    sdk::FSceneViewFamily* get_view_family() const {
+        // FSceneView inherits FSceneViewFixLayout, which has a virtual destructor
+        // in UE 5.6/5.7, so the Family pointer follows the vtable.
+        return *(sdk::FSceneViewFamily**)((uintptr_t)this + sizeof(void*));
+    }
+
     void constructor(const FSceneViewInitOptions* initOptions);
     static std::optional<uintptr_t> get_constructor_address();
 };
