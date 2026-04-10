@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <unordered_map>
 
 #include <utility/Scan.hpp>
 #include <utility/Module.hpp>
@@ -38,6 +39,24 @@ struct DiscoveryCacheState {
 };
 
 DiscoveryCacheState g_discovery_cache{};
+
+struct VFuncPatternCacheKey {
+    uintptr_t addr{};
+    std::string pattern{};
+
+    auto operator<=>(const VFuncPatternCacheKey&) const = default;
+};
+
+struct VFuncPatternCacheKeyHash {
+    size_t operator()(const VFuncPatternCacheKey& key) const {
+        size_t hash = std::hash<uintptr_t>{}(key.addr);
+        hash ^= std::hash<std::string>{}(key.pattern) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        return hash;
+    }
+};
+
+std::mutex g_vfunc_pattern_cache_mutex{};
+std::unordered_map<VFuncPatternCacheKey, bool, VFuncPatternCacheKeyHash> g_vfunc_pattern_cache{};
 
 std::string narrow_wstring(std::wstring_view value) {
     if (value.empty()) {
@@ -203,7 +222,20 @@ void save_discovery_cache_locked(const DiscoveryCacheState& state) {
 }
 
 bool is_vfunc_pattern(uintptr_t addr, std::string_view pattern) {
+    const auto pattern_key = std::string{pattern};
+    const auto cache_key = VFuncPatternCacheKey{addr, pattern_key};
+
+    {
+        std::scoped_lock _{g_vfunc_pattern_cache_mutex};
+
+        if (const auto it = g_vfunc_pattern_cache.find(cache_key); it != g_vfunc_pattern_cache.end()) {
+            return it->second;
+        }
+    }
+
     if (utility::scan(addr, 100, pattern.data()).value_or(0) == addr) {
+        std::scoped_lock _{g_vfunc_pattern_cache_mutex};
+        g_vfunc_pattern_cache.emplace(cache_key, true);
         return true;
     }
 
@@ -214,6 +246,8 @@ bool is_vfunc_pattern(uintptr_t addr, std::string_view pattern) {
 
     if (!module_within) {
         SPDLOG_ERROR("Cannot perform emulation, module not found to create pseudo shellcode");
+        std::scoped_lock _{g_vfunc_pattern_cache_mutex};
+        g_vfunc_pattern_cache.emplace(cache_key, false);
         return false;
     }
 
@@ -236,12 +270,16 @@ bool is_vfunc_pattern(uintptr_t addr, std::string_view pattern) {
         if (prev_was_branch && !IsBadReadPtr((void*)ctx.ctx->Registers.RegRip, 4)) {
             if (utility::scan(ctx.ctx->Registers.RegRip, 100, pattern.data()).value_or(0) == ctx.ctx->Registers.RegRip) {
                 SPDLOG_INFO("Encountered true vfunc at {:x}", ctx.ctx->Registers.RegRip);
+                std::scoped_lock _{g_vfunc_pattern_cache_mutex};
+                g_vfunc_pattern_cache.emplace(cache_key, true);
                 return true;
             }
         }
     } while(ctx.emulate() == SHEMU_SUCCESS && ctx.ctx->InstructionsCount < 50);
 
     SPDLOG_ERROR("Failed to find true vfunc at {:x}, reason {}", addr, ctx.status);
+    std::scoped_lock _{g_vfunc_pattern_cache_mutex};
+    g_vfunc_pattern_cache.emplace(cache_key, false);
     return false;
 };
 

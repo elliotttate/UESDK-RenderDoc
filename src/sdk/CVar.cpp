@@ -1,5 +1,7 @@
 #include <array>
 #include <string_view>
+#include <mutex>
+#include <unordered_map>
 
 #include <spdlog/spdlog.h>
 #include <utility/Scan.hpp>
@@ -17,13 +19,85 @@
 
 
 namespace sdk {
+namespace {
+struct AlternateCVarRefCacheKey {
+    std::wstring name{};
+    uint32_t known_default{};
+    uintptr_t module_base{};
+
+    auto operator<=>(const AlternateCVarRefCacheKey&) const = default;
+};
+
+struct AlternateCVarRefCacheKeyHash {
+    size_t operator()(const AlternateCVarRefCacheKey& key) const {
+        size_t hash = std::hash<std::wstring>{}(key.name);
+        hash ^= std::hash<uint32_t>{}(key.known_default) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        hash ^= std::hash<uintptr_t>{}(key.module_base) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        return hash;
+    }
+};
+
+struct ResolveCVarCacheKey {
+    uintptr_t start{};
+    std::wstring name{};
+    bool stop_at_first_mov{};
+
+    auto operator<=>(const ResolveCVarCacheKey&) const = default;
+};
+
+struct ResolveCVarCacheKeyHash {
+    size_t operator()(const ResolveCVarCacheKey& key) const {
+        size_t hash = std::hash<uintptr_t>{}(key.start);
+        hash ^= std::hash<std::wstring>{}(key.name) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        hash ^= std::hash<bool>{}(key.stop_at_first_mov) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        return hash;
+    }
+};
+
+std::mutex g_cvar_resolution_cache_mutex{};
+std::unordered_map<AlternateCVarRefCacheKey, uintptr_t, AlternateCVarRefCacheKeyHash> g_alternate_cvar_ref_cache{};
+std::unordered_map<ResolveCVarCacheKey, uintptr_t, ResolveCVarCacheKeyHash> g_resolve_cvar_cache{};
+
+bool try_get_cached_address(
+    const auto& cache,
+    const auto& key,
+    std::optional<uintptr_t>& out
+) {
+    std::scoped_lock _{g_cvar_resolution_cache_mutex};
+
+    if (const auto it = cache.find(key); it != cache.end()) {
+        out = (it->second == 0) ? std::nullopt : std::optional<uintptr_t>{it->second};
+        return true;
+    }
+
+    return false;
+}
+
+void cache_address(
+    auto& cache,
+    const auto& key,
+    std::optional<uintptr_t> value
+) {
+    std::scoped_lock _{g_cvar_resolution_cache_mutex};
+    cache[key] = value.value_or(0);
+}
+}
+
 std::optional<uintptr_t> find_alternate_cvar_ref(std::wstring_view str, uint32_t known_default, HMODULE module) {
+    const auto cache_key = AlternateCVarRefCacheKey{std::wstring{str}, known_default, (uintptr_t)module};
+    std::optional<uintptr_t> cached_result{};
+
+    if (try_get_cached_address(g_alternate_cvar_ref_cache, cache_key, cached_result)) {
+        return cached_result;
+    }
+
     SPDLOG_INFO("Performing alternate scan for cvar \"{}\"", utility::narrow(str));
 
     const auto str_data = utility::scan_string(module, str.data());
 
     if (!str_data) {
         SPDLOG_ERROR("Failed to find string for cvar \"{}\"", utility::narrow(str.data()));
+        cache_address(g_alternate_cvar_ref_cache, cache_key, std::nullopt);
         return std::nullopt;
     }
 
@@ -60,17 +134,27 @@ std::optional<uintptr_t> find_alternate_cvar_ref(std::wstring_view str, uint32_t
 
     if (!result) {
         SPDLOG_ERROR("Failed to find alternate cvar reference for \"{}\"", utility::narrow(str.data()));
+        cache_address(g_alternate_cvar_ref_cache, cache_key, std::nullopt);
         return std::nullopt;
     }
-    
+
+    cache_address(g_alternate_cvar_ref_cache, cache_key, result);
     return result;
 }
 
 std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring_view str, bool stop_at_first_mov) {
+    const auto cache_key = ResolveCVarCacheKey{start, std::wstring{str}, stop_at_first_mov};
+    std::optional<uintptr_t> cached_result{};
+
+    if (try_get_cached_address(g_resolve_cvar_cache, cache_key, cached_result)) {
+        return cached_result;
+    }
+
     const auto cvar_creation_ref = utility::scan_mnemonic(start, 100, "CALL");
 
     if (!cvar_creation_ref) {
         SPDLOG_ERROR("Failed to find cvar creation reference for {}", utility::narrow(str.data()));
+        cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
         return std::nullopt;
     }
 
@@ -150,6 +234,7 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
                         }
 
                         SPDLOG_INFO("Found cvar for \"{}\" at {:x} (referenced at {:x})", utility::narrow(str.data()), result, emu.ctx->Registers.RegRip);
+                        cache_address(g_resolve_cvar_cache, cache_key, result);
                         return result;
                     }
                 }
@@ -162,6 +247,7 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
 
             if (!raw_cvar_ref) {
                 SPDLOG_ERROR("Failed to find raw cvar reference for {}", utility::narrow(str.data()));
+                cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
                 return std::nullopt;
             }
 
@@ -205,13 +291,16 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
 
                 if (!ND_SUCCESS(status)) {
                     SPDLOG_ERROR("Failed to decode instruction for {}", utility::narrow(str.data()));
+                    cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
                     return std::nullopt;
                 }
 
                 if (ix.Instruction == ND_INS_MOV && ix.Operands[0].Type == ND_OP_MEM && ix.Operands[1].Type == ND_OP_REG &&
                     ix.Operands[1].Info.Register.Reg == NDR_RAX) 
                 {
-                    return (uintptr_t)(ip + ix.Length + ix.Operands[0].Info.Memory.Disp);
+                    const auto result = (uintptr_t)(ip + ix.Length + ix.Operands[0].Info.Memory.Disp);
+                    cache_address(g_resolve_cvar_cache, cache_key, result);
+                    return result;
                 }
 
                 ip += ix.Length;
@@ -225,6 +314,7 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
         auto lea_rcx_ref = utility::scan_mnemonic(start, 100, "LEA");
 
         if (!lea_rcx_ref || *lea_rcx_ref >= *cvar_creation_ref) {
+            cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
             return std::nullopt;
         }
 
@@ -232,6 +322,7 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
 
         if (!decoded) {
             SPDLOG_ERROR("Failed to decode instruction for {}", utility::narrow(str.data()));
+            cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
             return std::nullopt;
         }
 
@@ -257,6 +348,7 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
 
             if (!found_alternate_lea) {
                 SPDLOG_ERROR("Failed to find lea rcx for {}", utility::narrow(str.data()));
+                cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
                 return std::nullopt;
             }
         }
@@ -265,16 +357,22 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
 
         if (!cvar) {
             SPDLOG_ERROR("Failed to resolve displacement for {}", utility::narrow(str.data()));
+            cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
             return std::nullopt;
         }
 
         if (stop_at_first_mov) {
-            return *cvar + 8;
+            const auto result = *cvar + 8;
+            cache_address(g_resolve_cvar_cache, cache_key, result);
+            return result;
         } else {
-            return *cvar + 0x10;
+            const auto result = *cvar + 0x10;
+            cache_address(g_resolve_cvar_cache, cache_key, result);
+            return result;
         }
     }
 
+    cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
     return std::nullopt;
 }
 
