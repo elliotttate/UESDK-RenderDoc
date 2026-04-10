@@ -1,4 +1,6 @@
 #include <array>
+#include <cstddef>
+#include <initializer_list>
 #include <string_view>
 #include <mutex>
 #include <unordered_map>
@@ -57,6 +59,230 @@ struct ResolveCVarCacheKeyHash {
 std::mutex g_cvar_resolution_cache_mutex{};
 std::unordered_map<AlternateCVarRefCacheKey, uintptr_t, AlternateCVarRefCacheKeyHash> g_alternate_cvar_ref_cache{};
 std::unordered_map<ResolveCVarCacheKey, uintptr_t, ResolveCVarCacheKeyHash> g_resolve_cvar_cache{};
+std::recursive_mutex g_console_vfunc_state_mutex{};
+std::unordered_map<void*, bool> g_bad_console_setter_vtables{};
+std::unordered_map<void*, bool> g_failed_console_vtable_resolutions{};
+
+constexpr uint32_t MAX_REASONABLE_CONSOLE_VTABLE_INDEX = 128;
+constexpr uint32_t UE57_CONSOLE_RESOLVE_CONTEXT_INDEX = 21;
+constexpr uint32_t UE57_CONSOLE_SET_INDEX = 22;
+constexpr uint32_t UE57_CONSOLE_GET_INT_INDEX = 25;
+constexpr uint32_t UE57_CONSOLE_GET_FLOAT_INDEX = 26;
+constexpr size_t UE57_CONSOLE_REQUIRED_VTABLE_ENTRIES = UE57_CONSOLE_GET_FLOAT_INDEX + 1;
+
+struct UE57ConsoleResolvedContext {
+    uint32_t flags{};
+    int32_t tag_comparison_index{};
+    int32_t tag_number{};
+};
+
+static_assert(offsetof(UE57ConsoleResolvedContext, tag_comparison_index) == 4);
+static_assert(sizeof(UE57ConsoleResolvedContext) == 12);
+
+bool is_reasonable_console_vtable_index(uint32_t index) {
+    return index < MAX_REASONABLE_CONSOLE_VTABLE_INDEX;
+}
+
+bool is_ue_5_7() {
+    static const auto result = []() {
+        try {
+            const auto disk_version = sdk::get_file_version_info();
+            const auto str_version = utility::narrow(sdk::search_for_version(utility::get_executable()).value_or(L"0.00"));
+
+            if (str_version != "0.00") {
+                return str_version.starts_with("5.7");
+            }
+
+            return disk_version.dwFileVersionMS == 0x50007;
+        } catch (...) {
+            return false;
+        }
+    }();
+
+    return result;
+}
+
+bool is_valid_console_vtable_entry(void** vtable, uint32_t index) {
+    if (vtable == nullptr || !is_reasonable_console_vtable_index(index) ||
+        IsBadReadPtr(vtable, sizeof(void*) * (index + 1)) == TRUE) {
+        return false;
+    }
+
+    const auto entry = (uintptr_t)vtable[index];
+
+    if (entry == 0 || IsBadReadPtr((void*)entry, 1) == TRUE) {
+        return false;
+    }
+
+    return true;
+}
+
+bool console_vtable_entries_share_module(void** vtable, std::initializer_list<uint32_t> indices) {
+    std::optional<HMODULE> first_module{};
+
+    for (const auto index : indices) {
+        if (!is_valid_console_vtable_entry(vtable, index)) {
+            return false;
+        }
+
+        const auto entry_module = utility::get_module_within((uintptr_t)vtable[index]);
+
+        if (!entry_module) {
+            return false;
+        }
+
+        if (!first_module) {
+            first_module = *entry_module;
+        } else if (*first_module != *entry_module) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+std::optional<IConsoleObject::VtableInfo> try_locate_ue57_console_variable_vtable(void** vtable) {
+    if (!is_ue_5_7() || vtable == nullptr ||
+        IsBadReadPtr(vtable, sizeof(void*) * UE57_CONSOLE_REQUIRED_VTABLE_ENTRIES) == TRUE) {
+        return std::nullopt;
+    }
+
+    if (!console_vtable_entries_share_module(vtable, {
+            UE57_CONSOLE_RESOLVE_CONTEXT_INDEX,
+            UE57_CONSOLE_SET_INDEX,
+            UE57_CONSOLE_GET_INT_INDEX,
+            UE57_CONSOLE_GET_FLOAT_INDEX
+        })) {
+        return std::nullopt;
+    }
+
+    const auto resolve_context_fn = (uintptr_t)vtable[UE57_CONSOLE_RESOLVE_CONTEXT_INDEX];
+    const auto set_fn = (uintptr_t)vtable[UE57_CONSOLE_SET_INDEX];
+
+    // UE 5.7 changed Set() to take an FResolvedContext pointer. The concrete
+    // FConsoleVariable and FConsoleVariableRef setters both read Flags/Tag from r8.
+    const auto looks_like_ue57_resolve_context =
+        utility::scan(resolve_context_fn, 64, "48 89 6A 04").has_value() &&
+        utility::scan(resolve_context_fn, 64, "41 8B 00").has_value();
+    const auto looks_like_ue57_set =
+        utility::scan(set_fn, 64, "4D 8B 48 04").has_value() &&
+        utility::scan(set_fn, 64, "45 8B 00").has_value();
+
+    if (!looks_like_ue57_resolve_context || !looks_like_ue57_set) {
+        return std::nullopt;
+    }
+
+    IConsoleObject::VtableInfo info{};
+    info.set_vtable_index = UE57_CONSOLE_SET_INDEX;
+    info.get_int_vtable_index = UE57_CONSOLE_GET_INT_INDEX;
+    info.get_float_vtable_index = UE57_CONSOLE_GET_FLOAT_INDEX;
+    info.uses_ue57_resolved_set_context = true;
+
+    SPDLOG_INFO(
+        "Detected UE 5.7 IConsoleVariable vtable: vtable={:x}, Set={}, GetInt={}, GetFloat={}",
+        (uintptr_t)vtable,
+        info.set_vtable_index,
+        info.get_int_vtable_index,
+        info.get_float_vtable_index
+    );
+
+    return info;
+}
+
+template <typename Fn>
+Fn get_valid_console_vfunc(IConsoleObject* object, uint32_t index, const char* function_name) {
+    if (object == nullptr || IsBadReadPtr(object, sizeof(void*)) == TRUE || !is_reasonable_console_vtable_index(index)) {
+        SPDLOG_ERROR("Refusing to call {} with invalid console vtable index {}", function_name, index);
+        return nullptr;
+    }
+
+    const auto vtable = *(void***)object;
+
+    if (vtable == nullptr || IsBadReadPtr(vtable, sizeof(void*) * (index + 1)) == TRUE) {
+        SPDLOG_ERROR("Refusing to call {} because the console vtable is unreadable", function_name);
+        return nullptr;
+    }
+
+    const auto entry = (uintptr_t)vtable[index];
+
+    if (entry == 0 || IsBadReadPtr((void*)entry, 1) == TRUE) {
+        SPDLOG_ERROR("Refusing to call {} because vtable[{}] is invalid ({:x})", function_name, index, entry);
+        return nullptr;
+    }
+
+    const auto vtable_module = utility::get_module_within((uintptr_t)vtable[0]);
+    const auto entry_module = utility::get_module_within(entry);
+
+    if (vtable_module.has_value() && entry_module.has_value() && vtable_module != entry_module) {
+        SPDLOG_ERROR("Refusing to call {} because vtable[{}] resolves to a different module", function_name, index);
+        return nullptr;
+    }
+
+    return reinterpret_cast<Fn>(entry);
+}
+
+void* get_console_vtable(IConsoleObject* object) {
+    if (object == nullptr || IsBadReadPtr(object, sizeof(void*)) == TRUE) {
+        return nullptr;
+    }
+
+    return *(void***)object;
+}
+
+bool is_bad_console_setter_vtable(void* vtable) {
+    if (vtable == nullptr) {
+        return false;
+    }
+
+    std::scoped_lock _{g_console_vfunc_state_mutex};
+
+    if (const auto it = g_bad_console_setter_vtables.find(vtable); it != g_bad_console_setter_vtables.end()) {
+        return it->second;
+    }
+
+    return false;
+}
+
+void mark_bad_console_setter_vtable(void* vtable) {
+    if (vtable == nullptr) {
+        return;
+    }
+
+    std::scoped_lock _{g_console_vfunc_state_mutex};
+    g_bad_console_setter_vtables[vtable] = true;
+}
+
+bool has_failed_console_vtable_resolution(void* vtable) {
+    if (vtable == nullptr) {
+        return false;
+    }
+
+    std::scoped_lock _{g_console_vfunc_state_mutex};
+
+    if (const auto it = g_failed_console_vtable_resolutions.find(vtable); it != g_failed_console_vtable_resolutions.end()) {
+        return it->second;
+    }
+
+    return false;
+}
+
+void clear_failed_console_vtable_resolution(void* vtable) {
+    if (vtable == nullptr) {
+        return;
+    }
+
+    std::scoped_lock _{g_console_vfunc_state_mutex};
+    g_failed_console_vtable_resolutions.erase(vtable);
+}
+
+void mark_failed_console_vtable_resolution(void* vtable) {
+    if (vtable == nullptr) {
+        return;
+    }
+
+    std::scoped_lock _{g_console_vfunc_state_mutex};
+    g_failed_console_vtable_resolutions[vtable] = true;
+}
 
 bool try_get_cached_address(
     const auto& cache,
@@ -774,7 +1000,13 @@ std::optional<ConsoleVariableDataWrapper> get_one_frame_thread_lag_cvar() {
 }
 
 namespace sdk {
-void IConsoleVariable::Set(const wchar_t* value, uint32_t set_by_flags) {
+bool IConsoleVariable::Set(const wchar_t* value, uint32_t set_by_flags) {
+    const auto vtable = get_console_vtable(this);
+
+    if (is_bad_console_setter_vtable(vtable)) {
+        return false;
+    }
+
     const auto info = locate_vtable_indices();
 
     if (!info) {
@@ -785,13 +1017,47 @@ void IConsoleVariable::Set(const wchar_t* value, uint32_t set_by_flags) {
             once = false;
         }
 
-        return;
+        mark_bad_console_setter_vtable(vtable);
+        return false;
+    }
+
+    if (info->uses_ue57_resolved_set_context) {
+        using UE57SetFn = void(__fastcall*)(IConsoleVariable*, const wchar_t*, const UE57ConsoleResolvedContext*);
+        const auto func = get_valid_console_vfunc<UE57SetFn>(this, info->set_vtable_index, "UE 5.7 IConsoleVariable::Set");
+
+        if (func == nullptr) {
+            mark_bad_console_setter_vtable(vtable);
+            return false;
+        }
+
+        const UE57ConsoleResolvedContext context{set_by_flags, 0, 0};
+
+        __try {
+            func(this, value, &context);
+            return true;
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            SPDLOG_ERROR("Structured exception while calling UE 5.7 IConsoleVariable::Set()");
+            mark_bad_console_setter_vtable(vtable);
+            return false;
+        }
     }
 
     using SetFn = void(__thiscall*)(IConsoleVariable*, const wchar_t*, uint32_t);
-    const auto func = (*(SetFn**)this)[info->set_vtable_index];
+    const auto func = get_valid_console_vfunc<SetFn>(this, info->set_vtable_index, "IConsoleVariable::Set");
 
-    func(this, value, set_by_flags);
+    if (func == nullptr) {
+        mark_bad_console_setter_vtable(vtable);
+        return false;
+    }
+
+    __try {
+        func(this, value, set_by_flags);
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        SPDLOG_ERROR("Structured exception while calling IConsoleVariable::Set()");
+        mark_bad_console_setter_vtable(vtable);
+        return false;
+    }
 }
 
 int32_t IConsoleVariable::GetInt() {
@@ -809,9 +1075,18 @@ int32_t IConsoleVariable::GetInt() {
     }
 
     using GetIntFn = int32_t(__thiscall*)(IConsoleVariable*);
-    const auto func = (*(GetIntFn**)this)[info->get_int_vtable_index];
+    const auto func = get_valid_console_vfunc<GetIntFn>(this, info->get_int_vtable_index, "IConsoleVariable::GetInt");
 
-    return func(this);
+    if (func == nullptr) {
+        return 0;
+    }
+
+    __try {
+        return func(this);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        SPDLOG_ERROR("Structured exception while calling IConsoleVariable::GetInt()");
+        return 0;
+    }
 }
 
 float IConsoleVariable::GetFloat() {
@@ -829,9 +1104,18 @@ float IConsoleVariable::GetFloat() {
     }
 
     using GetFloatFn = float(__thiscall*)(IConsoleVariable*);
-    const auto func = (*(GetFloatFn**)this)[info->get_float_vtable_index];
+    const auto func = get_valid_console_vfunc<GetFloatFn>(this, info->get_float_vtable_index, "IConsoleVariable::GetFloat");
 
-    return func(this);
+    if (func == nullptr) {
+        return 0.0f;
+    }
+
+    __try {
+        return func(this);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        SPDLOG_ERROR("Structured exception while calling IConsoleVariable::GetFloat()");
+        return 0.0f;
+    }
 }
 
 struct FakeOutputDevice {
@@ -922,7 +1206,32 @@ std::optional<IConsoleObject::VtableInfo> IConsoleObject::locate_vtable_indices(
     const auto vtable = *(uintptr_t**)this;
 
     if (s_vtable_infos.contains(vtable)) {
-        return s_vtable_infos[vtable];
+        const auto info = s_vtable_infos[vtable];
+        const auto info_is_sane =
+            is_reasonable_console_vtable_index(info.as_console_command_index) &&
+            is_reasonable_console_vtable_index(info.release_index) &&
+            is_reasonable_console_vtable_index(info.execute_index) &&
+            is_reasonable_console_vtable_index(info.set_vtable_index) &&
+            is_reasonable_console_vtable_index(info.get_int_vtable_index) &&
+            is_reasonable_console_vtable_index(info.get_float_vtable_index);
+
+        if (info_is_sane) {
+            clear_failed_console_vtable_resolution((void*)vtable);
+            return info;
+        }
+
+        SPDLOG_WARN("Discarding invalid cached IConsoleObject vtable info for {:x}", (uintptr_t)vtable);
+        s_vtable_infos.erase(vtable);
+    }
+
+    if (const auto ue57_info = try_locate_ue57_console_variable_vtable((void**)vtable)) {
+        s_vtable_infos[vtable] = *ue57_info;
+        clear_failed_console_vtable_resolution((void*)vtable);
+        return *ue57_info;
+    }
+
+    if (has_failed_console_vtable_resolution((void*)vtable)) {
+        return std::nullopt;
     }
 
     // Search the vtable for the last function that returns nullptr (AsConsoleCommand)
@@ -1098,11 +1407,13 @@ std::optional<IConsoleObject::VtableInfo> IConsoleObject::locate_vtable_indices(
             SPDLOG_INFO("IConsoleVariable::GetInt vtable index: {}", vtable_info.get_int_vtable_index);
             SPDLOG_INFO("IConsoleVariable::GetFloat vtable index: {}", vtable_info.get_float_vtable_index);
 
+            clear_failed_console_vtable_resolution((void*)vtable);
             return vtable_info;
         }
     }
 
     SPDLOG_ERROR("Failed to locate IConsoleVariable::Set vtable index!");
+    mark_failed_console_vtable_resolution((void*)vtable);
 
     // TODO: verify that the destructor
     // hasnt been randomly inserted at the end

@@ -82,16 +82,17 @@ struct IConsoleObject {
         return func(this);
     }
 
-protected:
     struct VtableInfo {
-        uint32_t as_console_command_index;
-        uint32_t release_index;
-        uint32_t execute_index;
-        uint32_t set_vtable_index;
-        uint32_t get_int_vtable_index;
-        uint32_t get_float_vtable_index;
+        uint32_t as_console_command_index{};
+        uint32_t release_index{};
+        uint32_t execute_index{};
+        uint32_t set_vtable_index{};
+        uint32_t get_int_vtable_index{};
+        uint32_t get_float_vtable_index{};
+        bool uses_ue57_resolved_set_context{};
     };
 
+protected:
     std::optional<VtableInfo> locate_vtable_indices();
 
     static inline std::recursive_mutex s_vtable_mutex{};
@@ -108,7 +109,7 @@ protected:
 };
 
 struct IConsoleVariable : IConsoleObject {
-    void Set(const wchar_t* in, uint32_t set_by_flags = 0x8000000);
+    bool Set(const wchar_t* in, uint32_t set_by_flags = 0x8000000);
     int32_t GetInt();
     float GetFloat();
 };
