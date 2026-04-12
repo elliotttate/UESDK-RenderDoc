@@ -1,5 +1,7 @@
 #include <windows.h>
 
+#include <chrono>
+
 #include <spdlog/spdlog.h>
 
 #include <bdshemu.h>
@@ -13,6 +15,17 @@
 
 namespace sdk {
 IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* known_tex) {
+    if (known_tex == nullptr) {
+        static bool logged_null_known_texture = false;
+
+        if (!logged_null_known_texture) {
+            logged_null_known_texture = true;
+            SPDLOG_WARN("Cannot resolve FViewportInfo::GetRenderTargetProvider offset yet because known_tex is null; waiting for a Slate or render-target texture candidate");
+        }
+
+        return nullptr;
+    }
+
     auto resolve_offset = [this](FRHITexture2D* known_tex) -> uint32_t {
         // cannot bruteforce!
         if (known_tex == nullptr) {
@@ -118,16 +131,32 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
         return 0x0; // PLACEHOLDER
     };
 
-    static uint32_t offset = resolve_offset(known_tex);
+    static uint32_t offset = 0;
+    static FRHITexture2D* last_failed_known_tex = nullptr;
+    static std::chrono::steady_clock::time_point last_failed_known_tex_at{};
 
     // Keep trying to resolve it until we get a valid offset.
     if (offset == 0) {
+        const auto now = std::chrono::steady_clock::now();
+
+        if (known_tex == last_failed_known_tex &&
+            last_failed_known_tex_at.time_since_epoch().count() != 0 &&
+            now - last_failed_known_tex_at < std::chrono::seconds(2))
+        {
+            return nullptr;
+        }
+
         offset = resolve_offset(known_tex);
 
         if (offset == 0) {
+            last_failed_known_tex = known_tex;
+            last_failed_known_tex_at = std::chrono::steady_clock::now();
             SPDLOG_ERROR("Failed to resolve FViewportInfo::GetRenderTargetProvider offset!");
             return nullptr;
         }
+
+        last_failed_known_tex = nullptr;
+        last_failed_known_tex_at = {};
     }
 
     return *(IViewportRenderTargetProvider**)((uintptr_t)this + offset);
@@ -136,4 +165,5 @@ IViewportRenderTargetProvider* FViewportInfo::get_rt_provider(FRHITexture2D* kno
 FRHITexture2D*& FSlateResource::get_mutable_resource() {
     return *(FRHITexture2D**)((uintptr_t)this + resource_offset);
 }
+
 }

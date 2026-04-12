@@ -1,4 +1,5 @@
 #include <array>
+#include <Windows.h>
 #include <spdlog/spdlog.h>
 
 #include <bdshemu.h>
@@ -154,5 +155,74 @@ std::optional<size_t> FViewport::get_viewport_size_xy_index() {
     detail::update();
 
     return detail::viewport_size_xy_index;
+}
+
+FRHITexture2D* FViewport::get_scene_viewport_render_target_texture_direct() const {
+    // SHf/UE 5.4 FSceneViewport stores the actual scene FRHITexture on the FViewport base.
+    // The similarly named Slate viewport texture fields are FSlateRenderTargetRHI and must not be used here.
+    constexpr uintptr_t base_render_target_texture_offset = 0x08;
+    constexpr uintptr_t buffered_render_targets_data_offset = 0x2C0;
+    constexpr uintptr_t buffered_render_targets_count_offset = 0x2C8;
+    constexpr uintptr_t render_thread_texture_offset = 0x2E0;
+    constexpr uintptr_t buffered_render_targets_index_offset = 0x2F0;
+
+    auto is_valid_texture = [](FRHITexture2D* texture) {
+        if (texture == nullptr || IsBadReadPtr(texture, sizeof(void*))) {
+            return false;
+        }
+
+        void* vtable{};
+
+        try {
+            vtable = *(void**)texture;
+        } catch (...) {
+            return false;
+        }
+
+        if (vtable == nullptr || IsBadReadPtr(vtable, sizeof(void*))) {
+            return false;
+        }
+
+        if (!utility::get_module_within(vtable).has_value()) {
+            return false;
+        }
+
+        FRHITexture2D::set_vtable(vtable);
+        return true;
+    };
+
+    if (this == nullptr || IsBadReadPtr(this, buffered_render_targets_index_offset + sizeof(int32_t))) {
+        return nullptr;
+    }
+
+    const auto render_thread_texture = *(FRHITexture2D**)((uintptr_t)this + render_thread_texture_offset);
+
+    if (is_valid_texture(render_thread_texture)) {
+        return render_thread_texture;
+    }
+
+    const auto base_render_target_texture = *(FRHITexture2D**)((uintptr_t)this + base_render_target_texture_offset);
+
+    if (is_valid_texture(base_render_target_texture)) {
+        return base_render_target_texture;
+    }
+
+    const auto count = *(int32_t*)((uintptr_t)this + buffered_render_targets_count_offset);
+    const auto index = *(int32_t*)((uintptr_t)this + buffered_render_targets_index_offset);
+    const auto data = *(FRHITexture2D***)((uintptr_t)this + buffered_render_targets_data_offset);
+
+    if (count <= 0 || count > 8 || index < 0 || index >= count ||
+        data == nullptr || IsBadReadPtr(data, sizeof(FRHITexture2D*) * count))
+    {
+        return nullptr;
+    }
+
+    const auto buffered_texture = data[index];
+
+    if (is_valid_texture(buffered_texture)) {
+        return buffered_texture;
+    }
+
+    return nullptr;
 }
 }

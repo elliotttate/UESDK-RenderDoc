@@ -115,16 +115,28 @@ bool try_resolve_source_order_layout(FSceneViewFamily* view_family, sdk::FRender
     const auto base = has_vtable ? (uint32_t)sizeof(void*) : 0u;
     const auto views_offset = base;
     const auto render_target_offset = base + 0x28;
-    const auto scene_interface_offset = base + 0x38;
 
-    if (!validate_offsets(view_family, views_offset, render_target_offset, scene_interface_offset, rt_in_family)) {
-        return false;
+    auto try_layout = [&](uint32_t scene_interface_offset) {
+        if (!validate_offsets(view_family, views_offset, render_target_offset, scene_interface_offset, rt_in_family)) {
+            return false;
+        }
+
+        FSceneViewFamily::set_offsets(views_offset, render_target_offset, scene_interface_offset);
+
+        SPDLOG_INFO("[FSceneViewFamily] Resolved offsets from source-order layout: views=0x{:x}, render_target=0x{:x}, scene=0x{:x}",
+            views_offset, render_target_offset, scene_interface_offset);
+
+        return true;
+    };
+
+    // UE 5.4+ source/binary layouts commonly place SceneInterface immediately after RenderTarget.
+    if (try_layout(base + 0x30)) {
+        return true;
     }
 
-    FSceneViewFamily::set_offsets(views_offset, render_target_offset, scene_interface_offset);
-
-    SPDLOG_INFO("[FSceneViewFamily] Resolved offsets from source-order layout: views=0x{:x}, render_target=0x{:x}, scene=0x{:x}",
-        views_offset, render_target_offset, scene_interface_offset);
+    if (!try_layout(base + 0x38)) {
+        return false;
+    }
 
     return true;
 }

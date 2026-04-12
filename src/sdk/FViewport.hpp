@@ -55,6 +55,8 @@ public:
         return result;
     }
 
+    FRHITexture2D* get_scene_viewport_render_target_texture_direct() const;
+
 private:
 };
 }
