@@ -8,6 +8,8 @@
 
 #include <tracy/Tracy.hpp>
 
+#include <unordered_set>
+
 #include "CVar.hpp"
 
 #include "EngineModule.hpp"
@@ -260,6 +262,39 @@ std::optional<uintptr_t> UEngine::get_stereo_rendering_device_offset() {
         std::optional<uintptr_t> result{};
         bool is_next_call_isstereoscopic3d = false;
 
+        auto displacement_points_to_gengine = [&](uintptr_t addr) {
+            const auto disp = utility::resolve_displacement(addr);
+
+            if (!disp) {
+                return false;
+            }
+
+            // The first expression catches LEA rcx, [GEngine]. The second catches
+            // MOV rcx, [GEngine] where the global already contains the live engine.
+            return *disp == (uintptr_t)engine ||
+                (!IsBadReadPtr((void*)*disp, sizeof(void*)) && *(uintptr_t*)*disp == (uintptr_t)*engine);
+        };
+
+        auto instruction_loads_gengine_to_reg = [&](const INSTRUX& ix, uintptr_t ip, uint32_t reg) {
+            if (ix.OperandsCount < 2) {
+                return false;
+            }
+
+            if (ix.Operands[0].Type != ND_OP_REG || ix.Operands[0].Info.Register.Reg != reg) {
+                return false;
+            }
+
+            if (!ix.IsRipRelative || ix.Operands[1].Type != ND_OP_MEM) {
+                return false;
+            }
+
+            if (ix.Instruction != ND_INS_MOV && ix.Instruction != ND_INS_LEA) {
+                return false;
+            }
+
+            return displacement_points_to_gengine(ip);
+        };
+
         auto analyze_fn = [&](INSTRUX& ix, uintptr_t ex_ip) {
             // Skip this call if it's not IsStereoscopic3D (GEngine in RCX right before the call).
             if (!is_next_call_isstereoscopic3d) {
@@ -271,7 +306,14 @@ std::optional<uintptr_t> UEngine::get_stereo_rendering_device_offset() {
             // Emulate from this call now and find the first instruction that accesses the GEngine from any register
             // Use the offset it accesses as the offset to StereoRenderingDevice.
             const auto is_stereoscopic_3d_fn = utility::calculate_absolute(ex_ip + 1);
-            auto emu = utility::ShemuContext{*utility::get_module_within(is_stereoscopic_3d_fn)};
+            const auto module_within = utility::get_module_within(is_stereoscopic_3d_fn);
+
+            if (!module_within) {
+                SPDLOG_WARN("Could not resolve module for possible IsStereoscopic3D call at {:x}", is_stereoscopic_3d_fn);
+                return utility::ExhaustionResult::BREAK;
+            }
+
+            auto emu = utility::ShemuContext{*module_within};
 
             emu.ctx->Registers.RegRax = 0;
             emu.ctx->Registers.RegRip = (ND_UINT64)is_stereoscopic_3d_fn;
@@ -285,7 +327,6 @@ std::optional<uintptr_t> UEngine::get_stereo_rendering_device_offset() {
                 }
 
                 const auto ip = emu.ctx->Registers.RegRip;
-                const auto bytes = (uint8_t*)ip;
                 const auto decoded = utility::decode_one((uint8_t*)ip);
 
                 if (decoded) {
@@ -339,6 +380,7 @@ std::optional<uintptr_t> UEngine::get_stereo_rendering_device_offset() {
         };
 
         std::vector<uintptr_t> seen_callsites{};
+        std::unordered_set<uint32_t> gengine_registers{};
 
         // Linearly disassemble all instructions in UGameViewportClient::Draw.
         // When we hit a function that takes GEngine in RCX, we know that the next function call is IsStereoscopic3D.
@@ -354,20 +396,29 @@ std::optional<uintptr_t> UEngine::get_stereo_rendering_device_offset() {
                 }
             }
 
-            // mov rcx, addr
-            if (const auto disp = utility::resolve_displacement(ex_ip); disp) {
-                // the second expression catches UE dynamic/debug builds
-                if (*disp == (uintptr_t)engine || 
-                    (!IsBadReadPtr((void*)*disp, sizeof(void*)) && *(uintptr_t*)*disp == (uintptr_t)*engine)) 
-                {
-                    SPDLOG_INFO("Found GEngine in RCX at {:x}", ex_ip);
-                    is_next_call_isstereoscopic3d = true;
-                    return utility::ExhaustionResult::CONTINUE;
+            if (ix.Operands[0].Type == ND_OP_REG) {
+                const auto dst = ix.Operands[0].Info.Register.Reg;
+
+                if (instruction_loads_gengine_to_reg(ix, ex_ip, dst)) {
+                    gengine_registers.insert(dst);
+                } else if (ix.OperandsCount >= 2 &&
+                           ix.Instruction == ND_INS_MOV &&
+                           ix.Operands[1].Type == ND_OP_REG &&
+                           gengine_registers.contains(ix.Operands[1].Info.Register.Reg)) {
+                    gengine_registers.insert(dst);
+                } else if (ix.Instruction != ND_INS_NOP) {
+                    gengine_registers.erase(dst);
                 }
             }
 
             if (ix.BranchInfo.IsBranch && !ix.BranchInfo.IsConditional && std::string_view{ix.Mnemonic}.starts_with("CALL")) {
-                return analyze_fn(ix, ex_ip);
+                if (gengine_registers.contains(NDR_RCX)) {
+                    SPDLOG_INFO("Found GEngine in RCX at callsite {:x}", ex_ip);
+                    is_next_call_isstereoscopic3d = true;
+                    return analyze_fn(ix, ex_ip);
+                }
+
+                return utility::ExhaustionResult::STEP_OVER;
             }
 
             return utility::ExhaustionResult::CONTINUE;
