@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include <sdk/Math.hpp>
@@ -7,6 +8,7 @@
 #include <sdk/StereoStuff.hpp>
 
 #include "Enums.hpp"
+#include "FGuid.hpp"
 
 namespace ue4_27 {
 struct FXRDeviceId {
@@ -34,4 +36,31 @@ struct FXRMotionControllerData {
     char pad_91[0xf];
 }; // Size: 0xa0
 #pragma pack(pop)
+}
+
+namespace ue5_7 {
+#pragma pack(push, 1)
+struct FXRMotionControllerState {
+    bool bValid; // 0x00
+    char pad_1[0x3];
+    sdk::FName DeviceName; // 0x04
+    char pad_c[0x4];
+    ue::FGuid ApplicationInstanceID; // 0x10
+    ue::EXRSpaceType XRSpaceType; // 0x20
+    ue::EControllerHand Hand; // 0x21
+    ue::ETrackingStatus TrackingStatus; // 0x22
+    ue::EXRControllerPoseType XRControllerPoseType; // 0x23
+    char pad_24[0x4];
+    glm::vec<3, double> ControllerLocation; // 0x28
+    Quat<double> ControllerRotation; // 0x40
+    glm::vec<3, double> GripUnrealSpaceLocation; // 0x60
+    char pad_78[0x8];
+    Quat<double> GripUnrealSpaceRotation; // 0x80
+}; // Size: 0xa0
+#pragma pack(pop)
+static_assert(sizeof(FXRMotionControllerState) == 0xa0);
+static_assert(offsetof(FXRMotionControllerState, ControllerLocation) == 0x28);
+static_assert(offsetof(FXRMotionControllerState, ControllerRotation) == 0x40);
+static_assert(offsetof(FXRMotionControllerState, GripUnrealSpaceLocation) == 0x60);
+static_assert(offsetof(FXRMotionControllerState, GripUnrealSpaceRotation) == 0x80);
 }
