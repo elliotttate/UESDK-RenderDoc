@@ -53,6 +53,7 @@ void* resolve_d3d_resource_candidate(void* candidate);
 void* scan_object_for_d3d_resource(void* object, uintptr_t max_scan);
 void* try_shf_native_resource_fallback(const FRHITexture* texture);
 void* try_shf_native_resource_vtable_slot(const FRHITexture* texture, size_t index, const char* source);
+std::optional<uintptr_t> find_ue55_ue56_texture_desc_offset(const FRHITexture* texture);
 
 std::mutex g_native_resource_mutex{};
 std::unordered_map<uintptr_t, NativeResourceSelection> g_native_resource_cache{};
@@ -105,6 +106,51 @@ bool is_tq2_executable() {
 
 bool should_skip_wrapper_vfunc_probe() {
     return is_shf_executable() || is_tq2_executable();
+}
+
+std::optional<uintptr_t> find_ue55_ue56_texture_desc_offset(const FRHITexture* texture) {
+    if (texture == nullptr || IsBadReadPtr(texture, sizeof(void*))) {
+        return std::nullopt;
+    }
+
+    // UE 5.5/5.6 shipping keeps FRHITextureDesc at +0x20. Resource-info/
+    // validation builds can insert RHIValidation state and move it to +0xf0.
+    const auto texture_address = reinterpret_cast<uintptr_t>(texture);
+    constexpr std::array<uintptr_t, 2> desc_offsets{0x20, 0xf0};
+
+    for (const auto desc_offset : desc_offsets) {
+        if (texture_address + desc_offset < texture_address ||
+            IsBadReadPtr(reinterpret_cast<void*>(texture_address + desc_offset), 0x38)) {
+            continue;
+        }
+
+        const auto extent_x = *reinterpret_cast<const int32_t*>(texture_address + desc_offset + 0x24);
+        const auto extent_y = *reinterpret_cast<const int32_t*>(texture_address + desc_offset + 0x28);
+        const auto num_mips = *reinterpret_cast<const uint8_t*>(texture_address + desc_offset + 0x30);
+        const auto num_samples = *reinterpret_cast<const uint8_t*>(texture_address + desc_offset + 0x31);
+        const auto dimension = *reinterpret_cast<const uint8_t*>(texture_address + desc_offset + 0x32);
+        const auto format = *reinterpret_cast<const uint8_t*>(texture_address + desc_offset + 0x33);
+
+        if (extent_x <= 0 || extent_y <= 0 || extent_x > 65536 || extent_y > 65536) {
+            continue;
+        }
+
+        if (num_mips == 0 || num_mips > 32) {
+            continue;
+        }
+
+        if (!(num_samples == 1 || num_samples == 2 || num_samples == 4 || num_samples == 8 || num_samples == 16)) {
+            continue;
+        }
+
+        if (dimension > 8 || format == 0 || format > 128) {
+            continue;
+        }
+
+        return desc_offset;
+    }
+
+    return std::nullopt;
 }
 
 std::optional<uintptr_t> get_dynamic_rhi_module_base() {
@@ -1028,6 +1074,14 @@ void* FRHITexture::get_native_resource() const {
 
             return major == 5 && minor == 7;
             }();
+            const auto is_ue_55_or_56 = []() -> bool {
+                const auto file_version = sdk::get_file_version_info();
+                const auto major = HIWORD(file_version.dwFileVersionMS);
+                const auto minor = LOWORD(file_version.dwFileVersionMS);
+
+                return major == 5 && (minor == 5 || minor == 6);
+            }();
+            const auto is_d3d12_loaded = GetModuleHandleA("d3d12.dll") != nullptr || GetModuleHandleA("d3d12core.dll") != nullptr;
 
             struct CandidateInfo {
                 size_t index{};
@@ -1173,6 +1227,24 @@ void* FRHITexture::get_native_resource() const {
                 if (probe_index(kKnownIndex, true) && best_candidate.index == kKnownIndex && best_candidate.kind != CandidateKind::None) {
                     return finalize_selection();
                 }
+            }
+
+            if (is_d3d12_loaded && is_ue_55_or_56) {
+                const auto desc_offset = find_ue55_ue56_texture_desc_offset(tex);
+
+                if (!desc_offset.has_value()) {
+                    SPDLOG_WARN("Refusing unsafe UE 5.5/5.6 D3D12 FRHITexture::GetNativeResource scan for non-texture candidate {:x}", reinterpret_cast<uintptr_t>(tex));
+                    return selection;
+                }
+
+                const auto known_index = *desc_offset == 0xf0 ? 5ull : 4ull;
+                if (probe_index(known_index, true) && best_candidate.index == known_index && best_candidate.kind != CandidateKind::None) {
+                    SPDLOG_INFO("Selected UE 5.5/5.6 D3D12 direct vtable index {} for FRHITexture::GetNativeResource (desc offset 0x{:x})", known_index, *desc_offset);
+                    return finalize_selection();
+                }
+
+                SPDLOG_WARN("UE 5.5/5.6 D3D12 direct FRHITexture::GetNativeResource slot {} did not return a valid D3D resource for {:x}", known_index, reinterpret_cast<uintptr_t>(tex));
+                return selection;
             }
 
             if (is_shf) {
