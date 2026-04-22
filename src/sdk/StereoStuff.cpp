@@ -1,3 +1,4 @@
+#include <array>
 #include <unordered_set>
 
 #include <spdlog/spdlog.h>
@@ -45,22 +46,95 @@ void* FRHITexture::get_native_resource() const {
             module_path_lower.ends_with("d3d11on12.dll");
         };
 
-        auto validate_cached_candidate = [&](size_t index, std::optional<uintptr_t> wrapper_offset) -> bool {
+        auto verify_native_resource = [&](void* resource) {
+            if (resource == nullptr || IsBadReadPtr(resource, sizeof(void*))) {
+                return false;
+            }
+
+            const auto potential_vtable = *(void**)resource;
+
+            if (potential_vtable == nullptr || IsBadReadPtr(potential_vtable, sizeof(void*))) {
+                return false;
+            }
+
+            const auto module_within = utility::get_module_within(potential_vtable);
+
+            if (!module_within) {
+                return false;
+            }
+
+            const auto module_path = utility::get_module_path(*module_within);
+
+            if (!module_path) {
+                return false;
+            }
+
+            auto module_path_lower = std::string(*module_path);
+            std::transform(module_path_lower.begin(), module_path_lower.end(), module_path_lower.begin(), ::tolower);
+            return is_vtable_d3d(module_path_lower);
+        };
+
+        auto find_ue55_ue56_texture_desc_offset = [&]() -> std::optional<uintptr_t> {
+            if (tex == nullptr || IsBadReadPtr(tex, sizeof(void*))) {
+                return std::nullopt;
+            }
+
+            // UE 5.5/5.6 shipping puts FRHITextureDesc at +0x20. Editor/validation
+            // builds can insert RHIValidation state and move it to +0xf0.
+            const auto texture_address = (uintptr_t)tex;
+            constexpr std::array<uintptr_t, 2> desc_offsets{0x20, 0xf0};
+
+            for (const auto desc_offset : desc_offsets) {
+                if (texture_address + desc_offset < texture_address ||
+                    IsBadReadPtr((void*)(texture_address + desc_offset), 0x38)) {
+                    continue;
+                }
+
+                const auto extent_x = *(const int32_t*)(texture_address + desc_offset + 0x24);
+                const auto extent_y = *(const int32_t*)(texture_address + desc_offset + 0x28);
+                const auto num_mips = *(const uint8_t*)(texture_address + desc_offset + 0x30);
+                const auto num_samples = *(const uint8_t*)(texture_address + desc_offset + 0x31);
+                const auto dimension = *(const uint8_t*)(texture_address + desc_offset + 0x32);
+                const auto format = *(const uint8_t*)(texture_address + desc_offset + 0x33);
+
+                if (extent_x <= 0 || extent_y <= 0 || extent_x > 65536 || extent_y > 65536) {
+                    continue;
+                }
+
+                if (num_mips == 0 || num_mips > 32) {
+                    continue;
+                }
+
+                if (!(num_samples == 1 || num_samples == 2 || num_samples == 4 || num_samples == 8 || num_samples == 16)) {
+                    continue;
+                }
+
+                if (dimension > 8 || format == 0 || format > 128) {
+                    continue;
+                }
+
+                return desc_offset;
+            }
+
+            return std::nullopt;
+        };
+
+        auto call_direct_candidate = [&](size_t index, std::optional<uintptr_t> wrapper_offset, void** out_resource = nullptr) -> bool {
             if (index < 2 || index >= 15) {
                 return false;
             }
 
-            const auto func = vtable[index];
+            using DirectGetNativeResourceFn = void* (*)(const FRHITexture*);
+            const auto func = (DirectGetNativeResourceFn)vtable[index];
 
             if (func == nullptr || IsBadReadPtr(func, 1)) {
                 return false;
             }
 
-            uint8_t filler_data[0x100]{};
             void* potential_resource = nullptr;
 
             try {
-                potential_resource = func(tex, &filler_data);
+                potential_resource = func(tex);
             } catch (...) {
                 return false;
             }
@@ -69,36 +143,16 @@ void* FRHITexture::get_native_resource() const {
                 return false;
             }
 
-            auto verify_resource = [&](void* resource) {
-                if (resource == nullptr || IsBadReadPtr(resource, sizeof(void*))) {
-                    return false;
-                }
-
-                const auto potential_vtable = *(void**)resource;
-
-                if (potential_vtable == nullptr || IsBadReadPtr(potential_vtable, sizeof(void*))) {
-                    return false;
-                }
-
-                const auto module_within = utility::get_module_within(potential_vtable);
-
-                if (!module_within) {
-                    return false;
-                }
-
-                const auto module_path = utility::get_module_path(*module_within);
-
-                if (!module_path) {
-                    return false;
-                }
-
-                auto module_path_lower = std::string(*module_path);
-                std::transform(module_path_lower.begin(), module_path_lower.end(), module_path_lower.begin(), ::tolower);
-                return is_vtable_d3d(module_path_lower);
-            };
-
             if (!wrapper_offset.has_value()) {
-                return verify_resource(potential_resource);
+                if (!verify_native_resource(potential_resource)) {
+                    return false;
+                }
+
+                if (out_resource != nullptr) {
+                    *out_resource = potential_resource;
+                }
+
+                return true;
             }
 
             if (*wrapper_offset == 0 || *wrapper_offset > 0x30) {
@@ -106,10 +160,28 @@ void* FRHITexture::get_native_resource() const {
             }
 
             const auto nested_resource = *(void**)((uintptr_t)potential_resource + *wrapper_offset);
-            return verify_resource(nested_resource);
+            if (!verify_native_resource(nested_resource)) {
+                return false;
+            }
+
+            if (out_resource != nullptr) {
+                *out_resource = nested_resource;
+            }
+
+            return true;
         };
 
-        if (vtable_module != nullptr) {
+        auto validate_cached_candidate = [&](size_t index, std::optional<uintptr_t> wrapper_offset) -> bool {
+            return call_direct_candidate(index, wrapper_offset);
+        };
+
+        const auto is_d3d12_loaded = GetModuleHandleA("d3d12.dll") != nullptr || GetModuleHandleA("d3d12core.dll") != nullptr;
+        const auto is_ue55_or_ue56 = []() {
+            const auto version = sdk::get_file_version_info();
+            return version.dwFileVersionMS == 0x00050005 || version.dwFileVersionMS == 0x00050006;
+        }();
+
+        if (vtable_module != nullptr && !(is_d3d12_loaded && is_ue55_or_ue56)) {
             if (const auto cached = sdk::discovery_cache::load_entry("frhitexture_get_native_resource", *vtable_module)) {
                 const auto cached_index = cached->value("vtable_index", UINT32_MAX);
                 std::optional<uintptr_t> cached_wrapper_offset{};
@@ -126,6 +198,34 @@ void* FRHITexture::get_native_resource() const {
 
                 sdk::discovery_cache::invalidate_entry("frhitexture_get_native_resource");
             }
+        }
+
+        if (is_d3d12_loaded && is_ue55_or_ue56) {
+            const auto desc_offset = find_ue55_ue56_texture_desc_offset();
+
+            if (!desc_offset.has_value()) {
+                SPDLOG_WARN("Refusing unsafe UE 5.5/5.6 D3D12 FRHITexture::GetNativeResource scan for non-texture candidate {:x}", (uintptr_t)tex);
+                throw std::runtime_error("Refusing unsafe FRHITexture::GetNativeResource scan for non-texture candidate");
+            }
+
+            // UE 5.5/5.6 source puts GetNativeResource after GetDefaultBindlessHandle.
+            // RHI resource-info builds add one base virtual before FRHITexture, shifting the slot by one.
+            const auto ue55_ue56_get_native_resource_index = *desc_offset == 0xf0 ? 5ull : 4ull;
+
+            if (call_direct_candidate(ue55_ue56_get_native_resource_index, std::nullopt)) {
+                SPDLOG_INFO(" Found UE 5.5/5.6 D3D12 direct vtable index {} for FRHITexture::GetNativeResource (desc offset 0x{:x})", ue55_ue56_get_native_resource_index, *desc_offset);
+
+                if (vtable_module != nullptr) {
+                    sdk::discovery_cache::save_entry("frhitexture_get_native_resource", *vtable_module, {
+                        {"vtable_index", ue55_ue56_get_native_resource_index}
+                    });
+                }
+
+                return ue55_ue56_get_native_resource_index;
+            }
+
+            SPDLOG_WARN("UE 5.5/5.6 D3D12 direct FRHITexture::GetNativeResource slot {} did not return a valid D3D resource for {:x}", ue55_ue56_get_native_resource_index, (uintptr_t)tex);
+            throw std::runtime_error("UE 5.5/5.6 D3D12 FRHITexture::GetNativeResource direct slot failed");
         }
 
         std::optional<int> first_index_that_wasnt_self{};
