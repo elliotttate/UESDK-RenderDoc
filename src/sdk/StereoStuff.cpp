@@ -1237,13 +1237,18 @@ void* FRHITexture::get_native_resource() const {
                     return selection;
                 }
 
-                const auto known_index = *desc_offset == 0xf0 ? 5ull : 4ull;
-                if (probe_index(known_index, true) && best_candidate.index == known_index && best_candidate.kind != CandidateKind::None) {
-                    SPDLOG_INFO("Selected UE 5.5/5.6 D3D12 direct vtable index {} for FRHITexture::GetNativeResource (desc offset 0x{:x})", known_index, *desc_offset);
-                    return finalize_selection();
+                const std::array<size_t, 2> known_indices = *desc_offset == 0xf0
+                    ? std::array<size_t, 2>{5ull, 4ull}
+                    : std::array<size_t, 2>{4ull, 5ull};
+
+                for (const auto known_index : known_indices) {
+                    if (probe_index(known_index, true) && best_candidate.index == known_index && best_candidate.kind != CandidateKind::None) {
+                        SPDLOG_INFO("Selected UE 5.5/5.6 D3D12 direct vtable index {} for FRHITexture::GetNativeResource (desc offset 0x{:x})", known_index, *desc_offset);
+                        return finalize_selection();
+                    }
                 }
 
-                SPDLOG_WARN("UE 5.5/5.6 D3D12 direct FRHITexture::GetNativeResource slot {} did not return a valid D3D resource for {:x}", known_index, reinterpret_cast<uintptr_t>(tex));
+                SPDLOG_WARN("UE 5.5/5.6 D3D12 direct FRHITexture::GetNativeResource slots {} and {} did not return a valid D3D resource for {:x}", known_indices[0], known_indices[1], reinterpret_cast<uintptr_t>(tex));
                 return selection;
             }
 

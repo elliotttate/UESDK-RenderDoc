@@ -13,6 +13,7 @@ class UEngine : public sdk::UObject {
 public:
     static UEngine** get_lvalue();
     static UEngine* get();
+    static void set_runtime_engine(UEngine* engine);
 
     ULocalPlayer* get_localplayer(int32_t index = 0);
     APawn* get_localpawn(int32_t index = 0);

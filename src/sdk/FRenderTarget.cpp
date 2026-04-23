@@ -424,6 +424,15 @@ bool FRenderTarget::update_get_render_target_texture_index(const FRenderTarget* 
         SPDLOG_WARN("Failed to find FRenderTarget::GetRenderTargetTexture vtable index (no viable candidates)");
     }
 
+    const auto version = sdk::get_file_version_info();
+
+    if (version.dwFileVersionMS == 0x00050005 || version.dwFileVersionMS == 0x00050006) {
+        SPDLOG_WARN("Failed to pattern-match FRenderTarget::GetRenderTargetTexture; defaulting UE5.5/5.6 to vtable index 2");
+        s_get_render_target_texture_index = 2;
+        s_get_render_target_texture_mode = RenderTargetTextureGetterMode::DirectRef;
+        return true;
+    }
+
     return false;
 }
 }
