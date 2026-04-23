@@ -18,6 +18,22 @@
 #include "UGameEngine.hpp"
 
 namespace sdk {
+namespace {
+UEngine* g_runtime_engine{};
+}
+
+void UEngine::set_runtime_engine(UEngine* engine) {
+    if (engine == nullptr || IsBadReadPtr(engine, sizeof(void*))) {
+        return;
+    }
+
+    if (g_runtime_engine == nullptr) {
+        SPDLOG_INFO("Using UGameEngine::Tick runtime engine fallback at {:x}", (uintptr_t)engine);
+    }
+
+    g_runtime_engine = engine;
+}
+
 UEngine** UEngine::get_lvalue() {
     static auto engine = []() -> UEngine** {
         ZoneScopedN("UEngine::get_lvalue static init");
@@ -27,8 +43,8 @@ UEngine** UEngine::get_lvalue() {
         const auto calibrate_tilt_fn = utility::find_function_from_string_ref(module, L"CALIBRATEMOTION");
 
         if (!calibrate_tilt_fn) {
-            SPDLOG_ERROR("Failed to find CalibrateTilt function!");
-            return (UEngine**)nullptr;
+            SPDLOG_ERROR("Failed to find CalibrateTilt function! Falling back to runtime UGameEngine::Tick engine pointer.");
+            return &g_runtime_engine;
         }
 
         SPDLOG_INFO("CalibrateTilt function: {:x}", (uintptr_t)*calibrate_tilt_fn);
@@ -68,7 +84,7 @@ UEngine** UEngine::get_lvalue() {
         }
 
         SPDLOG_ERROR("Failed to find GEngine!");
-        return nullptr;
+        return &g_runtime_engine;
     }();
 
     return engine;

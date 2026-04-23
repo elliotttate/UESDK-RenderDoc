@@ -209,10 +209,19 @@ void* FRHITexture::get_native_resource() const {
             }
 
             // UE 5.5/5.6 source puts GetNativeResource after GetDefaultBindlessHandle.
-            // RHI resource-info builds add one base virtual before FRHITexture, shifting the slot by one.
-            const auto ue55_ue56_get_native_resource_index = *desc_offset == 0xf0 ? 5ull : 4ull;
+            // RHI resource-info builds add one base virtual before FRHITexture, shifting
+            // the slot by one. Some shipping UE5.6 builds keep the validation-sized
+            // FRHITextureDesc but not the shifted vtable tail, so try only the two
+            // defensible slots and require a real D3D resource before accepting either.
+            const std::array<size_t, 2> ue55_ue56_get_native_resource_indices = *desc_offset == 0xf0
+                ? std::array<size_t, 2>{5ull, 4ull}
+                : std::array<size_t, 2>{4ull, 5ull};
 
-            if (call_direct_candidate(ue55_ue56_get_native_resource_index, std::nullopt)) {
+            for (const auto ue55_ue56_get_native_resource_index : ue55_ue56_get_native_resource_indices) {
+                if (!call_direct_candidate(ue55_ue56_get_native_resource_index, std::nullopt)) {
+                    continue;
+                }
+
                 SPDLOG_INFO(" Found UE 5.5/5.6 D3D12 direct vtable index {} for FRHITexture::GetNativeResource (desc offset 0x{:x})", ue55_ue56_get_native_resource_index, *desc_offset);
 
                 if (vtable_module != nullptr) {
@@ -224,7 +233,8 @@ void* FRHITexture::get_native_resource() const {
                 return ue55_ue56_get_native_resource_index;
             }
 
-            SPDLOG_WARN("UE 5.5/5.6 D3D12 direct FRHITexture::GetNativeResource slot {} did not return a valid D3D resource for {:x}", ue55_ue56_get_native_resource_index, (uintptr_t)tex);
+            SPDLOG_WARN("UE 5.5/5.6 D3D12 direct FRHITexture::GetNativeResource slots {} and {} did not return a valid D3D resource for {:x}",
+                ue55_ue56_get_native_resource_indices[0], ue55_ue56_get_native_resource_indices[1], (uintptr_t)tex);
             throw std::runtime_error("UE 5.5/5.6 D3D12 FRHITexture::GetNativeResource direct slot failed");
         }
 
