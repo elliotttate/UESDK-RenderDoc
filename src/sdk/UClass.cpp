@@ -16,10 +16,40 @@
 #include "FProperty.hpp"
 #include "ScriptVector.hpp"
 #include "ScriptMatrix.hpp"
+#include "Utility.hpp"
 
 #include "UClass.hpp"
 
 namespace sdk {
+namespace {
+struct DetectedEngineVersion {
+    uint16_t major{};
+    uint16_t minor{};
+};
+
+bool is_sane_min_alignment(int32_t value) {
+    return value > 0 && value <= 0x1000 && (value & (value - 1)) == 0;
+}
+
+const DetectedEngineVersion& detected_engine_version() {
+    static const DetectedEngineVersion result = []() {
+        const auto version = sdk::get_file_version_info();
+
+        return DetectedEngineVersion{
+            (uint16_t)((version.dwFileVersionMS >> 16) & 0xffff),
+            (uint16_t)(version.dwFileVersionMS & 0xffff)
+        };
+    }();
+
+    return result;
+}
+
+bool uses_ue56_min_alignment_layout() {
+    const auto& version = detected_engine_version();
+    return version.major > 5 || (version.major == 5 && version.minor >= 6);
+}
+}
+
 UClass* UField::static_class() {
     return (UClass*)sdk::find_uobject(L"Class /Script/CoreUObject.Field");
 }
@@ -32,6 +62,70 @@ UClass* UStruct::static_class() {
 
 UClass* UClass::static_class() {
     return (UClass*)sdk::find_uobject(L"Class /Script/CoreUObject.Class");
+}
+
+int32_t UStruct::get_min_alignment() const {
+    const auto address = (uintptr_t)this + s_min_alignment_offset;
+    const auto raw32 = *(int32_t*)address;
+    const auto raw16 = (int32_t)*(int16_t*)address;
+    const auto should_use_16_bit = uses_ue56_min_alignment_layout();
+    auto alignment = should_use_16_bit ? raw16 : raw32;
+
+    if (is_sane_min_alignment(alignment)) {
+        if (should_use_16_bit && raw32 != raw16) {
+            static bool logged_16_bit_layout = false;
+
+            if (!logged_16_bit_layout) {
+                const auto& version = detected_engine_version();
+                SPDLOG_INFO(
+                    "[UStruct] Using UE {}.{} 16-bit MinAlignment layout at offset 0x{:X} (raw32={}, raw16={})",
+                    version.major, version.minor, s_min_alignment_offset, raw32, raw16);
+                logged_16_bit_layout = true;
+            }
+        }
+
+        return alignment;
+    }
+
+    if (is_sane_min_alignment(raw16)) {
+        static bool logged_fallback_to_16_bit = false;
+
+        if (!logged_fallback_to_16_bit) {
+            const auto& version = detected_engine_version();
+            SPDLOG_WARN(
+                "[UStruct] MinAlignment raw value was invalid on UE {}.{}; using 16-bit fallback at offset 0x{:X} (raw32={}, raw16={})",
+                version.major, version.minor, s_min_alignment_offset, raw32, raw16);
+            logged_fallback_to_16_bit = true;
+        }
+
+        return raw16;
+    }
+
+    if (is_sane_min_alignment(raw32)) {
+        static bool logged_fallback_to_32_bit = false;
+
+        if (!logged_fallback_to_32_bit) {
+            const auto& version = detected_engine_version();
+            SPDLOG_WARN(
+                "[UStruct] MinAlignment 16-bit value was invalid on UE {}.{}; using 32-bit fallback at offset 0x{:X} (raw32={}, raw16={})",
+                version.major, version.minor, s_min_alignment_offset, raw32, raw16);
+            logged_fallback_to_32_bit = true;
+        }
+
+        return raw32;
+    }
+
+    static bool logged_invalid_alignment = false;
+
+    if (!logged_invalid_alignment) {
+        const auto& version = detected_engine_version();
+        SPDLOG_ERROR(
+            "[UStruct] MinAlignment was invalid on UE {}.{} at offset 0x{:X}; using safe fallback alignment 1 (raw32={}, raw16={})",
+            version.major, version.minor, s_min_alignment_offset, raw32, raw16);
+        logged_invalid_alignment = true;
+    }
+
+    return 1;
 }
 
 void UField::update_offsets() {
