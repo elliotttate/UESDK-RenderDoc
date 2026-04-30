@@ -439,7 +439,7 @@ void UObjectBase::update_offsets_post_uobjectarray() {
     auto vtable_references = utility::scan_displacement_references(core_uobject, *s_vtable);
 
     if (vtable_references.empty()) {
-        SPDLOG_ERROR("[UObjectBase] Failed to find AddObject because vtable has no references 1");
+        SPDLOG_WARN("[UObjectBase] Failed to find AddObject because vtable has no references 1");
         return;
     }
 
@@ -449,7 +449,7 @@ void UObjectBase::update_offsets_post_uobjectarray() {
     }), vtable_references.end());
     
     if (vtable_references.empty()) {
-        SPDLOG_ERROR("[UObjectBase] Failed to find AddObject because vtable has no references 2");
+        SPDLOG_WARN("[UObjectBase] Failed to find AddObject because vtable has no references 2");
 
         if (core_uobject != nullptr) {
             const auto add_object_export = GetProcAddress(core_uobject, "?AddObject@UObjectBase@@AEAAXVFName@@W4EInternalObjectFlags@@@Z");
@@ -584,12 +584,12 @@ void UObjectBase::update_offsets_post_uobjectarray() {
     // Worst case scenario, the user crashes, but at least we tried.
     // We can solve the crash issues as they come.
     if (!correct_ref && vtable_references.size() == 1) {
-        SPDLOG_ERROR("[UObjectBase] Failed to find AddObject definitively, falling back to the only reference we found");
+        SPDLOG_WARN("[UObjectBase] Failed to find AddObject definitively, falling back to the only reference we found");
         correct_ref = vtable_references[0] + 4;
     }
 
     if (!correct_ref) {
-        SPDLOG_ERROR("[UObjectBase] Failed to find AddObject, unable to find correct reference");
+        SPDLOG_WARN("[UObjectBase] Failed to find AddObject, unable to find correct reference");
         return;
     }
 
@@ -713,7 +713,7 @@ void UObjectBase::update_offsets_post_uobjectarray() {
     }
 
     if (!s_add_object) {
-        SPDLOG_ERROR("[UObjectBase] Failed to find AddObject");
+        SPDLOG_WARN("[UObjectBase] Failed to find AddObject");
         return;
     }
 
