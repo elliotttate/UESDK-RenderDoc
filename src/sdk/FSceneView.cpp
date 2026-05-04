@@ -1,5 +1,7 @@
 #include <unordered_set>
 #include <cstdint>
+#include <cwctype>
+#include <string>
 
 #include <spdlog/spdlog.h>
 
@@ -13,6 +15,22 @@
 #include "FSceneView.hpp"
 
 namespace sdk {
+namespace {
+bool is_ue56_or_newer() {
+    static const auto result = []() {
+        auto version = sdk::search_for_version(utility::get_executable()).value_or(L"");
+
+        for (auto& ch : version) {
+            ch = static_cast<wchar_t>(std::towlower(ch));
+        }
+
+        return version.starts_with(L"5.6") || version.starts_with(L"5.7");
+    }();
+
+    return result;
+}
+}
+
 void FSceneViewInitOptionsBase::update_offsets(FSceneViewInitOptionsBase* options) {
     if (s_attempted_update || options == nullptr) {
         return;
@@ -55,10 +73,12 @@ void FSceneViewInitOptionsBase::update_offsets(FSceneViewInitOptionsBase* option
         const auto prev_ptr_fn = prev_ptr_vtable_is_valid ? prev_ptr_vtable[0] : 0;
         const auto prev_ptr_fn_is_valid = prev_ptr_fn != 0 && !IsBadReadPtr((void*)prev_ptr_fn, sizeof(void*)) && utility::get_module_within((void*)prev_ptr_fn);
         const bool prev_ptr_is_scene_view_family_ue4 = !prev_ptr_vtable_is_valid || !prev_ptr_fn_is_valid;
+        const bool prev_ptr_is_scene_view_family_ue5 = prev_ptr_vtable_is_valid && prev_ptr_fn_is_valid;
 
-        // Second valid pointer is the scene state... usually.
-        // The pointer preceding it should be the view family.
-        if (prev_ptr_is_scene_view_family_ue4) {
+        // Second valid pointer is the scene state... usually. The pointer
+        // preceding it should be the view family. UE4 FSceneViewFamily has no
+        // vtable here; UE5's does, so accept both shapes explicitly.
+        if (prev_ptr_is_scene_view_family_ue4 || prev_ptr_is_scene_view_family_ue5) {
             s_view_family_offset = i - (uint32_t)sizeof(void*);
             s_scene_state_offset = i;
             SPDLOG_INFO("[FSceneViewInitOptions] Found view family offset at {:x}", *s_view_family_offset);
@@ -89,9 +109,15 @@ void FSceneViewInitOptionsBase::update_offsets(FSceneViewInitOptionsBase* option
         }
     }
 
-    //s_stereo_pass_offset = *s_scene_state_offset + 0x50; // Usually true. If not, weird engine changes have been made.
-    s_stereo_pass_offset = *s_view_family_offset + (uint32_t)(offsetof(FSceneViewInitOptionsUE4, stereo_pass) - offsetof(FSceneViewInitOptionsUE4, family));
-    static_assert((offsetof(FSceneViewInitOptionsUE4, stereo_pass) - offsetof(FSceneViewInitOptionsUE4, family) == 0x58), "FSceneViewInitOptionsUE4 stereo_pass offset is not 0x58");
+    constexpr auto UE4_UE55_STEREO_PASS_DELTA =
+        (uint32_t)(offsetof(FSceneViewInitOptionsUE4, stereo_pass) - offsetof(FSceneViewInitOptionsUE4, family));
+    constexpr auto UE56_STEREO_PASS_DELTA =
+        (uint32_t)(offsetof(FSceneViewInitOptionsUE56, stereo_pass) - offsetof(FSceneViewInitOptionsUE56, family));
+
+    static_assert(UE4_UE55_STEREO_PASS_DELTA == 0x58, "FSceneViewInitOptions UE4/UE5.0-5.5 stereo_pass delta is not 0x58");
+    static_assert(UE56_STEREO_PASS_DELTA == 0x68, "FSceneViewInitOptions UE5.6+ stereo_pass delta is not 0x68");
+
+    s_stereo_pass_offset = *s_view_family_offset + (is_ue56_or_newer() ? UE56_STEREO_PASS_DELTA : UE4_UE55_STEREO_PASS_DELTA);
 
     SPDLOG_INFO("[FSceneViewInitOptions] Found stereo pass offset at {:x}", *s_stereo_pass_offset);
 }
