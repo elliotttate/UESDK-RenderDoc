@@ -102,6 +102,21 @@ public:
     virtual std::optional<size_t> GetPassthroughCameraUVs_RenderThread_index() const { return std::nullopt; }
 };
 
+class IStereoRenderingVT {
+public:
+    static IStereoRenderingVT& get() {
+        static IStereoRenderingVT instance;
+        return instance;
+    }
+
+    virtual bool implemented() const { return false; }
+
+    virtual std::optional<size_t> GetLODViewIndex_index() const { return std::nullopt; }
+    virtual std::optional<size_t> RenderTexture_RenderThread_index() const { return std::nullopt; }
+    virtual std::optional<size_t> RenderTexture_RenderThread_RDG_index() const { return std::nullopt; }
+    virtual std::optional<size_t> GetRenderTargetManager_index() const { return std::nullopt; }
+};
+
 class IHeadMountedDisplayVT {
 public:
     static IHeadMountedDisplayVT& get() {
@@ -407,6 +422,389 @@ public:
     std::optional<size_t> HasVisibleAreaMesh_index() const override { return 36; }
     std::optional<size_t> DrawHiddenAreaMesh_index() const override { return 37; }
     std::optional<size_t> DrawVisibleAreaMesh_index() const override { return 38; }
+    std::optional<size_t> DrawDistortionMesh_RenderThread_index() const override { return 39; }
+    std::optional<size_t> UpdateScreenSettings_index() const override { return 40; }
+    std::optional<size_t> GetDistortionTextureLeft_index() const override { return 41; }
+    std::optional<size_t> GetDistortionTextureRight_index() const override { return 42; }
+    std::optional<size_t> GetTextureOffsetLeft_index() const override { return 43; }
+    std::optional<size_t> GetTextureOffsetRight_index() const override { return 44; }
+    std::optional<size_t> GetTextureScaleLeft_index() const override { return 45; }
+    std::optional<size_t> GetTextureScaleRight_index() const override { return 46; }
+    std::optional<size_t> GetRedDistortionParameters_index() const override { return 47; }
+    std::optional<size_t> GetGreenDistortionParameters_index() const override { return 48; }
+    std::optional<size_t> GetBlueDistortionParameters_index() const override { return 49; }
+    std::optional<size_t> NeedsUpscalePostProcessPass_index() const override { return 50; }
+    std::optional<size_t> RecordAnalytics_index() const override { return 51; }
+    std::optional<size_t> DoesAppUseVRFocus_index() const override { return 52; }
+    std::optional<size_t> DoesAppHaveVRFocus_index() const override { return 53; }
+    std::optional<size_t> IsRenderingPaused_index() const override { return 54; }
+};
+}
+
+namespace ue5_4 {
+class IXRTrackingSystemVT : public ue5_3::IXRTrackingSystemVT {
+public:
+    static IXRTrackingSystemVT& get() {
+        static IXRTrackingSystemVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_4 {
+class IXRCameraVT : public ue5_3::IXRCameraVT {
+public:
+    static IXRCameraVT& get() {
+        static IXRCameraVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_4 {
+class IStereoRenderingVT : public detail::IStereoRenderingVT {
+public:
+    static IStereoRenderingVT& get() {
+        static IStereoRenderingVT instance;
+        return instance;
+    }
+
+    bool implemented() const override { return true; }
+
+    std::optional<size_t> GetLODViewIndex_index() const override { return 6; }
+    std::optional<size_t> RenderTexture_RenderThread_index() const override { return 14; }
+    std::optional<size_t> GetRenderTargetManager_index() const override { return 15; }
+};
+}
+
+namespace ue5_4 {
+class IHeadMountedDisplayVT : public ue5_3::IHeadMountedDisplayVT {
+public:
+    static IHeadMountedDisplayVT& get() {
+        static IHeadMountedDisplayVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_5 {
+class IXRTrackingSystemVT : public ue5_4::IXRTrackingSystemVT {
+public:
+    static IXRTrackingSystemVT& get() {
+        static IXRTrackingSystemVT instance;
+        return instance;
+    }
+
+    // UE 5.5 adds FXRMotionControllerState and FXRHandTrackingState after the
+    // deprecated FXRMotionControllerData slot. Keep the tail explicit so
+    // controller/HMD aim hooks do not overwrite the interaction-profile slot.
+    std::optional<size_t> GetMotionControllerState_index() const override { return 55; }
+    std::optional<size_t> GetHandTrackingState_index() const override { return 56; }
+    std::optional<size_t> GetCurrentInteractionProfile_index() const override { return 57; }
+    std::optional<size_t> ConfigureGestures_index() const override { return 58; }
+    std::optional<size_t> ConnectRemoteXRDevice_index() const override { return 59; }
+    std::optional<size_t> DisconnectRemoteXRDevice_index() const override { return 60; }
+    std::optional<size_t> GetPlayAreaBounds_index() const override { return 61; }
+    std::optional<size_t> GetTrackingOriginTransform_index() const override { return 62; }
+    std::optional<size_t> GetPlayAreaRect_index() const override { return 63; }
+    std::optional<size_t> GetIOpenXRHMD_index() const override { return 64; }
+};
+}
+
+namespace ue5_5 {
+class IXRCameraVT : public ue5_4::IXRCameraVT {
+public:
+    static IXRCameraVT& get() {
+        static IXRCameraVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_5 {
+class IStereoRenderingVT : public ue5_4::IStereoRenderingVT {
+public:
+    static IStereoRenderingVT& get() {
+        static IStereoRenderingVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_5 {
+class IHeadMountedDisplayVT : public ue5_4::IHeadMountedDisplayVT {
+public:
+    static IHeadMountedDisplayVT& get() {
+        static IHeadMountedDisplayVT instance;
+        return instance;
+    }
+
+    // UE 5.5 removed BeginRendering_* from IHeadMountedDisplay. UE 5.6.1 PDBs
+    // match this layout, so ue5_6 intentionally inherits these shifted slots.
+    std::optional<size_t> BeginRendering_RenderThread_index() const override { return std::nullopt; }
+    std::optional<size_t> BeginRendering_GameThread_index() const override { return std::nullopt; }
+    std::optional<size_t> IsSpectatorScreenActive_index() const override { return 20; }
+    std::optional<size_t> GetSpectatorScreenController_index() const override { return 21; }
+    std::optional<size_t> GetSpectatorScreenController_2_index() const override { return 22; }
+    std::optional<size_t> CreateHMDPostProcessPass_RenderThread_index() const override { return 23; }
+    std::optional<size_t> GetPixelDenity_index() const override { return 24; }
+    std::optional<size_t> SetPixelDensity_index() const override { return 25; }
+    std::optional<size_t> GetIdealRenderTargetSize_index() const override { return 26; }
+    std::optional<size_t> GetIdealDebugCanvasRenderTargetSize_index() const override { return 27; }
+    std::optional<size_t> GetDistortionScalingFactor_index() const override { return 28; }
+    std::optional<size_t> GetLensCenterOffset_index() const override { return 29; }
+    std::optional<size_t> GetDistortionWarpValues_index() const override { return 30; }
+    std::optional<size_t> IsChromaAbCorrectionEnabled_index() const override { return 31; }
+    std::optional<size_t> GetChromaAbCorrectionValues_index() const override { return 32; }
+    std::optional<size_t> HasHiddenAreaMesh_index() const override { return 33; }
+    std::optional<size_t> HasVisibleAreaMesh_index() const override { return 34; }
+    std::optional<size_t> DrawHiddenAreaMesh_index() const override { return 35; }
+    std::optional<size_t> DrawVisibleAreaMesh_index() const override { return 37; }
+    std::optional<size_t> DrawDistortionMesh_RenderThread_index() const override { return 39; }
+    std::optional<size_t> UpdateScreenSettings_index() const override { return 40; }
+    std::optional<size_t> GetDistortionTextureLeft_index() const override { return 41; }
+    std::optional<size_t> GetDistortionTextureRight_index() const override { return 42; }
+    std::optional<size_t> GetTextureOffsetLeft_index() const override { return 43; }
+    std::optional<size_t> GetTextureOffsetRight_index() const override { return 44; }
+    std::optional<size_t> GetTextureScaleLeft_index() const override { return 45; }
+    std::optional<size_t> GetTextureScaleRight_index() const override { return 46; }
+    std::optional<size_t> GetRedDistortionParameters_index() const override { return 47; }
+    std::optional<size_t> GetGreenDistortionParameters_index() const override { return 48; }
+    std::optional<size_t> GetBlueDistortionParameters_index() const override { return 49; }
+    std::optional<size_t> NeedsUpscalePostProcessPass_index() const override { return 50; }
+    std::optional<size_t> RecordAnalytics_index() const override { return 51; }
+    std::optional<size_t> DoesAppUseVRFocus_index() const override { return 52; }
+    std::optional<size_t> DoesAppHaveVRFocus_index() const override { return 53; }
+    std::optional<size_t> IsRenderingPaused_index() const override { return 54; }
+};
+}
+
+namespace ue5_6 {
+class IXRTrackingSystemVT : public ue5_5::IXRTrackingSystemVT {
+public:
+    static IXRTrackingSystemVT& get() {
+        static IXRTrackingSystemVT instance;
+        return instance;
+    }
+
+    // UE 5.6.0/5.6.1 removed RefreshPoses and added RDG render-thread
+    // overload slots. Keep the shifted tail explicit so IXR hooks do not write
+    // into stale UE 5.5 positions.
+    std::optional<size_t> RefreshPoses_index() const override { return std::nullopt; }
+    std::optional<size_t> RebaseObjectOrientationAndPosition_index() const override { return 10; }
+    std::optional<size_t> GetCurrentPose_index() const override { return 11; }
+    std::optional<size_t> GetRelativeEyePose_index() const override { return 12; }
+    std::optional<size_t> GetTrackingSensorProperties_index() const override { return 13; }
+    std::optional<size_t> GetTrackedDeviceType_index() const override { return 14; }
+    std::optional<size_t> GetTrackedDevicePropertySerialNumber_index() const override { return 15; }
+    std::optional<size_t> SetTrackingOrigin_index() const override { return 16; }
+    std::optional<size_t> GetTrackingOrigin_index() const override { return 17; }
+    std::optional<size_t> GetTrackingToWorldTransform_index() const override { return 18; }
+    std::optional<size_t> GetWorldToMetersScale_index() const override { return 19; }
+    std::optional<size_t> GetFloorToEyeTrackingTransform_index() const override { return 20; }
+    std::optional<size_t> UpdateTrackingToWorldTransform_index() const override { return 21; }
+    std::optional<size_t> GetAudioListenerOffset_index() const override { return 22; }
+    std::optional<size_t> ResetOrientationAndPosition_index() const override { return 23; }
+    std::optional<size_t> ResetOrientation_index() const override { return 24; }
+    std::optional<size_t> ResetPosition_index() const override { return 25; }
+    std::optional<size_t> SetBaseRotation_index() const override { return 26; }
+    std::optional<size_t> GetBaseRotation_index() const override { return 27; }
+    std::optional<size_t> SetBaseOrientation_index() const override { return 28; }
+    std::optional<size_t> GetBaseOrientation_index() const override { return 29; }
+    std::optional<size_t> SetBasePosition_index() const override { return 30; }
+    std::optional<size_t> GetBasePosition_index() const override { return 31; }
+    std::optional<size_t> CalibrateExternalTrackingSource_index() const override { return 32; }
+    std::optional<size_t> UpdateExternalTrackingPosition_index() const override { return 33; }
+    std::optional<size_t> GetXRCamera_index() const override { return 34; }
+    std::optional<size_t> GetHMDDevice_index() const override { return 35; }
+    std::optional<size_t> GetStereoRenderingDevice_index() const override { return 36; }
+    std::optional<size_t> GetXRInput_index() const override { return 37; }
+    std::optional<size_t> GetARCompositionComponent_index() const override { return 38; }
+    std::optional<size_t> GetARCompositionComponent_2_index() const override { return 39; }
+    std::optional<size_t> GetLoadingScreen_index() const override { return 40; }
+    std::optional<size_t> IsHeadTrackingAllowed_index() const override { return 41; }
+    std::optional<size_t> IsHeadTrackingAllowedForWorld_index() const override { return 42; }
+    std::optional<size_t> IsHeadTrackingEnforced_index() const override { return 43; }
+    std::optional<size_t> SetHeadTrackingEnforced_index() const override { return 44; }
+    std::optional<size_t> OnBeginPlay_index() const override { return 45; }
+    std::optional<size_t> OnEndPlay_index() const override { return 46; }
+    std::optional<size_t> OnStartGameFrame_index() const override { return 47; }
+    std::optional<size_t> OnEndGameFrame_index() const override { return 48; }
+    std::optional<size_t> OnBeginRendering_RenderThread_index() const override { return 49; }
+    std::optional<size_t> OnBeginRendering_GameThread_index() const override { return 51; }
+    std::optional<size_t> OnLateUpdateApplied_RenderThread_index() const override { return 53; }
+    std::optional<size_t> GetHMDData_index() const override { return 55; }
+    std::optional<size_t> GetMotionControllerData_index() const override { return 56; }
+    std::optional<size_t> GetMotionControllerState_index() const override { return 57; }
+    std::optional<size_t> GetHandTrackingState_index() const override { return 58; }
+    std::optional<size_t> GetCurrentInteractionProfile_index() const override { return 59; }
+    std::optional<size_t> ConfigureGestures_index() const override { return std::nullopt; }
+    std::optional<size_t> ConnectRemoteXRDevice_index() const override { return 60; }
+    std::optional<size_t> DisconnectRemoteXRDevice_index() const override { return 61; }
+    std::optional<size_t> GetPlayAreaBounds_index() const override { return 62; }
+    std::optional<size_t> GetTrackingOriginTransform_index() const override { return 63; }
+    std::optional<size_t> GetPlayAreaRect_index() const override { return 64; }
+    std::optional<size_t> GetIOpenXRHMD_index() const override { return 65; }
+};
+}
+
+namespace ue5_6 {
+class IXRCameraVT : public ue5_5::IXRCameraVT {
+public:
+    static IXRCameraVT& get() {
+        static IXRCameraVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_6 {
+class IStereoRenderingVT : public ue5_5::IStereoRenderingVT {
+public:
+    static IStereoRenderingVT& get() {
+        static IStereoRenderingVT instance;
+        return instance;
+    }
+
+    // UE 5.6 added the FRDGBuilder RenderTexture_RenderThread overload before
+    // GetRenderTargetManager.
+    std::optional<size_t> RenderTexture_RenderThread_RDG_index() const override { return 15; }
+    std::optional<size_t> GetRenderTargetManager_index() const override { return 16; }
+};
+}
+
+namespace ue5_6 {
+class IHeadMountedDisplayVT : public ue5_5::IHeadMountedDisplayVT {
+public:
+    static IHeadMountedDisplayVT& get() {
+        static IHeadMountedDisplayVT instance;
+        return instance;
+    }
+
+    // UE 5.6.0/5.6.1 source and 5.6.1 PDBs match the UE 5.5
+    // IHeadMountedDisplay layout, so keep inheriting the shifted tail.
+};
+}
+
+namespace ue5_7 {
+class IStereoRenderingVT : public ue5_6::IStereoRenderingVT {
+public:
+    static IStereoRenderingVT& get() {
+        static IStereoRenderingVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_7 {
+class IXRTrackingSystemVT : public ue5_6::IXRTrackingSystemVT {
+public:
+    static IXRTrackingSystemVT& get() {
+        static IXRTrackingSystemVT instance;
+        return instance;
+    }
+
+    // UE 5.7 removed RefreshPoses and replaced XRMotionControllerData with
+    // FXRMotionControllerState. Keep the full tail explicit so aim-mode vtable
+    // hooks do not inherit stale 5.6 slot numbers.
+    std::optional<size_t> RefreshPoses_index() const override { return std::nullopt; }
+    std::optional<size_t> RebaseObjectOrientationAndPosition_index() const override { return 10; }
+    std::optional<size_t> GetCurrentPose_index() const override { return 11; }
+    std::optional<size_t> GetRelativeEyePose_index() const override { return 12; }
+    std::optional<size_t> GetTrackingSensorProperties_index() const override { return 13; }
+    std::optional<size_t> GetTrackedDeviceType_index() const override { return 14; }
+    std::optional<size_t> GetTrackedDevicePropertySerialNumber_index() const override { return 15; }
+    std::optional<size_t> SetTrackingOrigin_index() const override { return 16; }
+    std::optional<size_t> GetTrackingOrigin_index() const override { return 17; }
+    std::optional<size_t> GetTrackingToWorldTransform_index() const override { return 18; }
+    std::optional<size_t> GetWorldToMetersScale_index() const override { return 19; }
+    std::optional<size_t> GetFloorToEyeTrackingTransform_index() const override { return 20; }
+    std::optional<size_t> UpdateTrackingToWorldTransform_index() const override { return 21; }
+    std::optional<size_t> GetAudioListenerOffset_index() const override { return 22; }
+    std::optional<size_t> ResetOrientationAndPosition_index() const override { return 23; }
+    std::optional<size_t> ResetOrientation_index() const override { return 24; }
+    std::optional<size_t> ResetPosition_index() const override { return 25; }
+    std::optional<size_t> SetBaseRotation_index() const override { return 26; }
+    std::optional<size_t> GetBaseRotation_index() const override { return 27; }
+    std::optional<size_t> SetBaseOrientation_index() const override { return 28; }
+    std::optional<size_t> GetBaseOrientation_index() const override { return 29; }
+    std::optional<size_t> SetBasePosition_index() const override { return 30; }
+    std::optional<size_t> GetBasePosition_index() const override { return 31; }
+    std::optional<size_t> CalibrateExternalTrackingSource_index() const override { return 32; }
+    std::optional<size_t> UpdateExternalTrackingPosition_index() const override { return 33; }
+    std::optional<size_t> GetXRCamera_index() const override { return 34; }
+    std::optional<size_t> GetHMDDevice_index() const override { return 35; }
+    std::optional<size_t> GetStereoRenderingDevice_index() const override { return 36; }
+    std::optional<size_t> GetXRInput_index() const override { return 37; }
+    std::optional<size_t> GetARCompositionComponent_index() const override { return 38; }
+    std::optional<size_t> GetARCompositionComponent_2_index() const override { return 39; }
+    std::optional<size_t> GetLoadingScreen_index() const override { return 40; }
+    std::optional<size_t> IsHeadTrackingAllowed_index() const override { return 41; }
+    std::optional<size_t> IsHeadTrackingAllowedForWorld_index() const override { return 42; }
+    std::optional<size_t> IsHeadTrackingEnforced_index() const override { return 43; }
+    std::optional<size_t> SetHeadTrackingEnforced_index() const override { return 44; }
+    std::optional<size_t> OnBeginPlay_index() const override { return 45; }
+    std::optional<size_t> OnEndPlay_index() const override { return 46; }
+    std::optional<size_t> OnStartGameFrame_index() const override { return 47; }
+    std::optional<size_t> OnEndGameFrame_index() const override { return 48; }
+    std::optional<size_t> OnBeginRendering_RenderThread_index() const override { return 49; }
+    std::optional<size_t> OnBeginRendering_GameThread_index() const override { return 51; }
+    std::optional<size_t> OnLateUpdateApplied_RenderThread_index() const override { return 53; }
+    std::optional<size_t> GetHMDData_index() const override { return 55; }
+    std::optional<size_t> GetMotionControllerData_index() const override { return std::nullopt; }
+    std::optional<size_t> GetMotionControllerState_index() const override { return 56; }
+    std::optional<size_t> GetHandTrackingState_index() const override { return 57; }
+    std::optional<size_t> GetCurrentInteractionProfile_index() const override { return 58; }
+    std::optional<size_t> ConfigureGestures_index() const override { return std::nullopt; }
+    std::optional<size_t> ConnectRemoteXRDevice_index() const override { return 59; }
+    std::optional<size_t> DisconnectRemoteXRDevice_index() const override { return 60; }
+    std::optional<size_t> GetPlayAreaBounds_index() const override { return 61; }
+    std::optional<size_t> GetTrackingOriginTransform_index() const override { return 62; }
+    std::optional<size_t> GetPlayAreaRect_index() const override { return 63; }
+    std::optional<size_t> GetIOpenXRHMD_index() const override { return 64; }
+};
+}
+
+namespace ue5_7 {
+class IXRCameraVT : public ue5_6::IXRCameraVT {
+public:
+    static IXRCameraVT& get() {
+        static IXRCameraVT instance;
+        return instance;
+    }
+};
+}
+
+namespace ue5_7 {
+class IHeadMountedDisplayVT : public ue5_6::IHeadMountedDisplayVT {
+public:
+    static IHeadMountedDisplayVT& get() {
+        static IHeadMountedDisplayVT instance;
+        return instance;
+    }
+
+    // UE 5.7 removed BeginRendering_* from IHeadMountedDisplay. Keep the
+    // remaining tail explicit so the fake HMD device does not inherit stale
+    // UE 5.6 slots when games query render target/debug canvas sizes.
+    std::optional<size_t> BeginRendering_RenderThread_index() const override { return std::nullopt; }
+    std::optional<size_t> BeginRendering_GameThread_index() const override { return std::nullopt; }
+    std::optional<size_t> IsSpectatorScreenActive_index() const override { return 20; }
+    std::optional<size_t> GetSpectatorScreenController_index() const override { return 21; }
+    std::optional<size_t> GetSpectatorScreenController_2_index() const override { return 22; }
+    std::optional<size_t> CreateHMDPostProcessPass_RenderThread_index() const override { return 23; }
+    std::optional<size_t> GetPixelDenity_index() const override { return 24; }
+    std::optional<size_t> SetPixelDensity_index() const override { return 25; }
+    std::optional<size_t> GetIdealRenderTargetSize_index() const override { return 26; }
+    std::optional<size_t> GetIdealDebugCanvasRenderTargetSize_index() const override { return 27; }
+    std::optional<size_t> GetDistortionScalingFactor_index() const override { return 28; }
+    std::optional<size_t> GetLensCenterOffset_index() const override { return 29; }
+    std::optional<size_t> GetDistortionWarpValues_index() const override { return 30; }
+    std::optional<size_t> IsChromaAbCorrectionEnabled_index() const override { return 31; }
+    std::optional<size_t> GetChromaAbCorrectionValues_index() const override { return 32; }
+    std::optional<size_t> HasHiddenAreaMesh_index() const override { return 33; }
+    std::optional<size_t> HasVisibleAreaMesh_index() const override { return 34; }
+    std::optional<size_t> DrawHiddenAreaMesh_index() const override { return 35; }
+    std::optional<size_t> DrawVisibleAreaMesh_index() const override { return 37; }
     std::optional<size_t> DrawDistortionMesh_RenderThread_index() const override { return 39; }
     std::optional<size_t> UpdateScreenSettings_index() const override { return 40; }
     std::optional<size_t> GetDistortionTextureLeft_index() const override { return 41; }
@@ -954,6 +1352,22 @@ public:
     std::optional<size_t> SetupLateUpdate_index() const override { return 7; }
     std::optional<size_t> CalculateStereoCameraOffset_index() const override { return 8; }
     std::optional<size_t> GetPassthroughCameraUVs_RenderThread_index() const override { return 9; }
+};
+}
+
+namespace ue4_27 {
+class IStereoRenderingVT : public detail::IStereoRenderingVT {
+public:
+    static IStereoRenderingVT& get() {
+        static IStereoRenderingVT instance;
+        return instance;
+    }
+
+    bool implemented() const override { return true; }
+
+    std::optional<size_t> GetLODViewIndex_index() const override { return 15; }
+    std::optional<size_t> RenderTexture_RenderThread_index() const override { return 22; }
+    std::optional<size_t> GetRenderTargetManager_index() const override { return 23; }
 };
 }
 
