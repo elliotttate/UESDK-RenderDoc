@@ -80,6 +80,17 @@ struct FSceneViewProjectionDataT : public FSceneViewInitOptionsBase {
 };
 
 template <typename T>
+struct FSceneViewProjectionDataUE5T : public FSceneViewInitOptionsBase {
+    glm::vec<3, T> view_origin{};
+    __declspec(align(16)) glm::mat<4, 4, T, glm::defaultp> view_rotation_matrix{};
+    __declspec(align(16)) glm::mat<4, 4, T, glm::defaultp> projection_matrix{};
+
+    int32_t view_rect[4];
+    glm::vec<3, T> camera_to_view_target{};
+    int32_t constrained_view_rect[4];
+};
+
+template <typename T>
 struct FSceneViewInitOptionsT : public FSceneViewProjectionDataT<T> {
     FSceneViewFamily* family{nullptr};
     FSceneViewStateInterface* scene_view_state{nullptr};
@@ -97,9 +108,52 @@ struct FSceneViewInitOptionsT : public FSceneViewProjectionDataT<T> {
     uint32_t stereo_pass{};
 };
 
+template <typename T>
+struct FSceneViewInitOptionsUE5T : public FSceneViewProjectionDataUE5T<T> {
+    FSceneViewFamily* family{nullptr};
+    FSceneViewStateInterface* scene_view_state{nullptr};
+    void* actor{nullptr};
+    int32_t player_index{};
+
+    void* view_element_drawer{};
+
+    // FLinearColor
+    float background_color[4]{};
+    float overlay_color[4]{};
+    float color_scale[4]{};
+
+    // EStereoscopicPass
+    uint32_t stereo_pass{};
+};
+
+template <typename T>
+struct FSceneViewInitOptionsUE56T : public FSceneViewProjectionDataUE5T<T> {
+    FSceneViewFamily* family{nullptr};
+    FSceneViewStateInterface* scene_view_state{nullptr};
+    FSceneViewStateInterface* exposure_scene_view_state{nullptr};
+
+    // FSceneViewOwner in UE5.6+.
+    uint32_t actor_unique_id{};
+    uint32_t actor_unique_id_pad{};
+    void* actor{};
+
+    int32_t player_index{};
+
+    void* view_element_drawer{};
+
+    // FLinearColor
+    float background_color[4]{};
+    float overlay_color[4]{};
+    float color_scale[4]{};
+
+    // EStereoscopicPass
+    uint32_t stereo_pass{};
+};
+
 using FSceneViewInitOptions = FSceneViewInitOptionsT<float>;
 using FSceneViewInitOptionsUE4 = FSceneViewInitOptionsT<float>;
-using FSceneViewInitOptionsUE5 = FSceneViewInitOptionsT<double>;
+using FSceneViewInitOptionsUE5 = FSceneViewInitOptionsUE5T<double>;
+using FSceneViewInitOptionsUE56 = FSceneViewInitOptionsUE56T<double>;
 
 struct FSceneView {
     void constructor(const FSceneViewInitOptions* initOptions);
