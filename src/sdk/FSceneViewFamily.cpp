@@ -130,15 +130,27 @@ bool FSceneViewFamily::update_offsets(FSceneViewFamily* view_family, sdk::FRende
     }
 
     auto find_scene_after_render_target = [&]() {
-        const auto start_offset = *s_render_target_offset + (uint32_t)sizeof(FRenderTarget*);
+        // UE 4.27+ / UE5 source layouts place RenderTargetDepth between
+        // RenderTarget and Scene. Prefer the source-confirmed Scene slot first,
+        // then fall back for older/custom layouts that omit RenderTargetDepth.
+        const auto preferred_scene_offset = *s_render_target_offset + (uint32_t)(2 * sizeof(FRenderTarget*));
+        s_scene_interface_offset = look_for_next_valid_vtable_object(
+            preferred_scene_offset,
+            preferred_scene_offset + (uint32_t)sizeof(void*),
+            "scene interface");
 
-        s_scene_interface_offset = look_for_next_valid_vtable_object(start_offset, 0x100, "scene interface");
+        if (!s_scene_interface_offset) {
+            const auto start_offset = *s_render_target_offset + (uint32_t)sizeof(FRenderTarget*);
+            s_scene_interface_offset = look_for_next_valid_vtable_object(start_offset, 0x100, "scene interface");
+
+            if (!s_scene_interface_offset) {
+                SPDLOG_WARN("[FSceneViewFamily] Failed to find scene interface offset, defaulting to 0x{:x}", start_offset);
+                s_scene_interface_offset = start_offset;
+            }
+        }
 
         if (s_scene_interface_offset) {
             SPDLOG_INFO("[FSceneViewFamily] Found scene interface offset at 0x{:x}", *s_scene_interface_offset);
-        } else {
-            SPDLOG_WARN("[FSceneViewFamily] Failed to find scene interface offset, defaulting to 0x{:x}", start_offset);
-            s_scene_interface_offset = start_offset;
         }
     };
 
