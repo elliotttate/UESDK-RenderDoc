@@ -10,6 +10,7 @@
 
 namespace sdk {
 struct FSceneView;
+struct FRHICommandListBase;
 class FViewport;
 }
 
@@ -143,6 +144,50 @@ struct IStereoRenderTargetManager {
     virtual void* pad3() { return nullptr; }
     virtual void* pad4() { return nullptr; }
     virtual void* pad5() { return nullptr; }
+};
+
+// UE 5.8 removed several deprecated render-target-manager virtuals and made
+// the RHI command list part of the multi-texture allocation ABI.
+struct IStereoRenderTargetManager_58 {
+    virtual bool ShouldUseSeparateRenderTarget() const = 0;
+    virtual void CalculateRenderTargetSize(const sdk::FViewport& Viewport, uint32_t& InOutSizeX, uint32_t& InOutSizeY) = 0;
+    virtual bool NeedReAllocateViewportRenderTarget(const sdk::FViewport& Viewport) = 0;
+    virtual bool NeedReAllocateShadingRateTexture(const void* ShadingRateTarget) { return false; }
+
+    virtual bool AllocateRenderTargetTextures(sdk::FRHICommandListBase& RHICmdList, uint32_t SizeX, uint32_t SizeY, uint8_t Format, uint32_t NumLayers,
+        ETextureCreateFlags Flags, ETextureCreateFlags TargetableTextureFlags, TArray<FTexture2DRHIRef>& OutTargetableTextures,
+        TArray<FTexture2DRHIRef>& OutShaderResourceTextures, uint32_t NumSamples = 1) {
+        return AllocateRenderTargetTextures(SizeX, SizeY, Format, NumLayers, Flags, TargetableTextureFlags, OutTargetableTextures, OutShaderResourceTextures, NumSamples);
+    }
+
+    virtual bool AllocateRenderTargetTextures(uint32_t SizeX, uint32_t SizeY, uint8_t Format, uint32_t NumLayers,
+        ETextureCreateFlags Flags, ETextureCreateFlags TargetableTextureFlags, TArray<FTexture2DRHIRef>& OutTargetableTextures,
+        TArray<FTexture2DRHIRef>& OutShaderResourceTextures, uint32_t NumSamples = 1) {
+        return false;
+    }
+
+    virtual uint8_t GetActualColorSwapchainFormat() const { return 0; }
+    virtual int32_t AcquireColorTexture() { return -1; }
+    virtual int32_t AcquireDepthTexture() { return -1; }
+
+    virtual bool AllocateDepthTexture(uint32_t Index, uint32_t SizeX, uint32_t SizeY, uint8_t Format, uint32_t NumMips,
+        ETextureCreateFlags Flags, ETextureCreateFlags TargetableTextureFlags, FTexture2DRHIRef& OutTargetableTexture,
+        FTexture2DRHIRef& OutShaderResourceTexture, uint32_t NumSamples = 1) {
+        return false;
+    }
+
+    virtual bool AllocateShadingRateTexture(uint32_t Index, uint32_t RenderSizeX, uint32_t RenderSizeY, uint8_t Format, uint32_t NumMips,
+        ETextureCreateFlags Flags, ETextureCreateFlags TargetableTextureFlags, FTexture2DRHIRef& OutTexture, FIntPoint& OutTextureSize) {
+        return false;
+    }
+
+    virtual bool HDRGetMetaDataForStereo(void* OutDisplayOutputFormat, void* OutDisplayColorGamut, bool& OutbHDRSupported) { return false; }
+    virtual bool ReconfigureForShaderPlatform(int32_t NewShaderPlatform) { return false; }
+    virtual bool GetRecommendedMotionVectorTextureSize(FIntPoint& OutTextureSize) { return false; }
+    virtual bool GetMotionVectorTexture(uint32_t Index, const FIntPoint& Size, uint8_t Format, uint32_t NumMips,
+        ETextureCreateFlags Flags, FTexture2DRHIRef& OutTexture, uint32_t NumSamples = 1) { return false; }
+    virtual bool GetMotionVectorDepthTexture(uint32_t Index, const FIntPoint& Size, uint8_t Format, uint32_t NumMips,
+        ETextureCreateFlags Flags, FTexture2DRHIRef& OutTexture, uint32_t NumSamples = 1) { return false; }
 };
 
 struct IStereoRenderTargetManager_Special {

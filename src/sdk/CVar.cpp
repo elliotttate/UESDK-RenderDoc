@@ -83,17 +83,19 @@ bool is_reasonable_console_vtable_index(uint32_t index) {
     return index < MAX_REASONABLE_CONSOLE_VTABLE_INDEX;
 }
 
-bool is_ue_5_7() {
+bool uses_resolved_console_context_set() {
     static const auto result = []() {
         try {
             const auto disk_version = sdk::get_file_version_info();
             const auto str_version = utility::narrow(sdk::search_for_version(utility::get_executable()).value_or(L"0.00"));
 
             if (str_version != "0.00") {
-                return str_version.starts_with("5.7");
+                return str_version.starts_with("5.7") ||
+                    str_version.starts_with("5.8") ||
+                    str_version.starts_with("5.9");
             }
 
-            return disk_version.dwFileVersionMS == 0x50007;
+            return disk_version.dwFileVersionMS >= 0x50007;
         } catch (...) {
             return false;
         }
@@ -142,7 +144,7 @@ bool console_vtable_entries_share_module(void** vtable, std::initializer_list<ui
 }
 
 std::optional<IConsoleObject::VtableInfo> try_locate_ue57_console_variable_vtable(void** vtable) {
-    if (!is_ue_5_7() || vtable == nullptr ||
+    if (!uses_resolved_console_context_set() || vtable == nullptr ||
         IsBadReadPtr(vtable, sizeof(void*) * UE57_CONSOLE_REQUIRED_VTABLE_ENTRIES) == TRUE) {
         return std::nullopt;
     }
@@ -179,7 +181,7 @@ std::optional<IConsoleObject::VtableInfo> try_locate_ue57_console_variable_vtabl
     info.uses_ue57_resolved_set_context = true;
 
     SPDLOG_INFO(
-        "Detected UE 5.7 IConsoleVariable vtable: vtable={:x}, Set={}, GetInt={}, GetFloat={}",
+        "Detected UE 5.7+ IConsoleVariable vtable: vtable={:x}, Set={}, GetInt={}, GetFloat={}",
         (uintptr_t)vtable,
         info.set_vtable_index,
         info.get_int_vtable_index,
@@ -1023,7 +1025,7 @@ bool IConsoleVariable::Set(const wchar_t* value, uint32_t set_by_flags) {
 
     if (info->uses_ue57_resolved_set_context) {
         using UE57SetFn = void(__fastcall*)(IConsoleVariable*, const wchar_t*, const UE57ConsoleResolvedContext*);
-        const auto func = get_valid_console_vfunc<UE57SetFn>(this, info->set_vtable_index, "UE 5.7 IConsoleVariable::Set");
+        const auto func = get_valid_console_vfunc<UE57SetFn>(this, info->set_vtable_index, "UE 5.7+ IConsoleVariable::Set");
 
         if (func == nullptr) {
             mark_bad_console_setter_vtable(vtable);
@@ -1036,7 +1038,7 @@ bool IConsoleVariable::Set(const wchar_t* value, uint32_t set_by_flags) {
             func(this, value, &context);
             return true;
         } __except(EXCEPTION_EXECUTE_HANDLER) {
-            SPDLOG_ERROR("Structured exception while calling UE 5.7 IConsoleVariable::Set()");
+            SPDLOG_ERROR("Structured exception while calling UE 5.7+ IConsoleVariable::Set()");
             mark_bad_console_setter_vtable(vtable);
             return false;
         }
