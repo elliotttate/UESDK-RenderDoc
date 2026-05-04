@@ -129,12 +129,14 @@ bool try_resolve_source_order_layout(FSceneViewFamily* view_family, sdk::FRender
         return true;
     };
 
-    // UE 5.4+ source/binary layouts commonly place SceneInterface immediately after RenderTarget.
-    if (try_layout(base + 0x30)) {
+    // UE 4.27+ / UE5 source layouts place RenderTargetDepth between
+    // RenderTarget and Scene. Prefer the source-confirmed Scene slot first,
+    // then fall back for older/custom layouts that omit RenderTargetDepth.
+    if (try_layout(base + 0x38)) {
         return true;
     }
 
-    if (!try_layout(base + 0x38)) {
+    if (!try_layout(base + 0x30)) {
         return false;
     }
 
