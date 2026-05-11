@@ -59,6 +59,7 @@ FMalloc* FMalloc::get() {
         FMalloc** result = nullptr;
 
         std::unordered_set<uintptr_t> seen_displacements{};
+        size_t allocator_candidate_count = 0;
 
         utility::exhaustive_decode((uint8_t*)*object_base_init_fn, 100, [&](utility::ExhaustionContext& ctx) -> utility::ExhaustionResult {
             if (result != nullptr) {
@@ -101,6 +102,8 @@ FMalloc* FMalloc::get() {
                 return utility::ExhaustionResult::CONTINUE;
             }
 
+            ++allocator_candidate_count;
+
             for (auto i = 0; i < 30; ++i) {
                 const auto fn = (uintptr_t)vtable[i];
 
@@ -126,13 +129,17 @@ FMalloc* FMalloc::get() {
 
                 const std::vector<std::wstring> allocator_names {
                     L"binned",
+                    L"Binned",
                     L"binned2",
+                    L"Binned2",
                     L"tbbmalloc",
                     L"ansimalloc",
+                    L"ANSI",
                     L"binnedmalloc",
                     L"binnedmalloc2",
                     L"binnedmalloc3",
                     L"mimalloc",
+                    L"Mimalloc",
                     L"stompmalloc",
                     L"Binned3",
                     L"TBB",
@@ -151,7 +158,10 @@ FMalloc* FMalloc::get() {
         });
 
         if (!result) {
-            SPDLOG_ERROR("[FMalloc::get] Failed to find GMalloc");
+            SPDLOG_ERROR(
+                "[FMalloc::get] Failed to find GMalloc after checking {} unique displacements and {} allocator-like candidates",
+                seen_displacements.size(),
+                allocator_candidate_count);
             return nullptr;
         }
 
