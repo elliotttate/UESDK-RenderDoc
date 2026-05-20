@@ -62,10 +62,19 @@ public:
         *(uint32_t*)((uintptr_t)this + *s_stereo_pass_offset) = pass;
     }
 
+    std::optional<float> get_world_to_meters_scale() const {
+        if (!s_world_to_meters_offset.has_value()) {
+            return std::nullopt;
+        }
+
+        return *(float*)((uintptr_t)this + *s_world_to_meters_offset);
+    }
+
 protected:
     static inline std::optional<uint32_t> s_view_family_offset{};
     static inline std::optional<uint32_t> s_scene_state_offset{};
     static inline std::optional<uint32_t> s_stereo_pass_offset{};
+    static inline std::optional<uint32_t> s_world_to_meters_offset{};
     static inline bool s_attempted_update{false};
 };
 
