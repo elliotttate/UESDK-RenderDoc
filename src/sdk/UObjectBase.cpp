@@ -472,7 +472,8 @@ void UObjectBase::update_offsets_post_uobjectarray() {
         }
     }
 
-    std::optional<uintptr_t> correct_ref{};
+    //std::optional<uintptr_t> correct_ref{};
+    std::vector<uintptr_t> correct_ref_candidates{};
     std::vector<uintptr_t> backup_functions{};
 
     for (auto ref : vtable_references) {
@@ -505,6 +506,8 @@ void UObjectBase::update_offsets_post_uobjectarray() {
             SPDLOG_INFO("Skipping reference at 0x{:X} because it references UObject(FVTableHelper& Helper)", ref);
             continue;
         }
+
+        std::optional<uintptr_t> correct_ref{};
 
         // Make sure there's a mov [reg+something], 0xFFFFFFFF somewhere really close by in the path
         utility::exhaustive_decode((uint8_t*)ref + 4, 15, [&](utility::ExhaustionContext& ctx) -> utility::ExhaustionResult {
@@ -566,15 +569,12 @@ void UObjectBase::update_offsets_post_uobjectarray() {
                         }
                     }
                 }
-
-                if (correct_ref) {
-                    break;
-                }
             }
         }
 
         if (correct_ref) {
-            break;
+            correct_ref_candidates.push_back(*correct_ref);
+            continue;
         }
 
         SPDLOG_INFO("Skipping reference at 0x{:X} because it doesn't reference 0xFFFFFFFF", ref);
@@ -583,129 +583,136 @@ void UObjectBase::update_offsets_post_uobjectarray() {
     // If all failed, just fall back to the singular reference.
     // Worst case scenario, the user crashes, but at least we tried.
     // We can solve the crash issues as they come.
-    if (!correct_ref && vtable_references.size() == 1) {
-        SPDLOG_WARN("[UObjectBase] Failed to find AddObject definitively, falling back to the only reference we found");
-        correct_ref = vtable_references[0] + 4;
+    if (correct_ref_candidates.empty() && vtable_references.size() == 1) {
+        SPDLOG_ERROR("[UObjectBase] Failed to find AddObject definitively, falling back to the only reference we found");
+        correct_ref_candidates.push_back(vtable_references[0] + 4);
     }
 
-    if (!correct_ref) {
-        SPDLOG_WARN("[UObjectBase] Failed to find AddObject, unable to find correct reference");
+    if (correct_ref_candidates.empty()) {
+        SPDLOG_ERROR("[UObjectBase] Failed to find AddObject, unable to find correct reference");
         return;
     }
 
-    SPDLOG_INFO("[UObjectBase] Examining reference at 0x{:X}", *correct_ref);
+    for (const auto& correct_ref : correct_ref_candidates) {
+        SPDLOG_INFO("[UObjectBase] Examining reference at 0x{:X}", correct_ref);
 
-    utility::exhaustive_decode((uint8_t*)*correct_ref, 100, [&](utility::ExhaustionContext& ctx) -> utility::ExhaustionResult {
-        if (s_add_object) {
-            return utility::ExhaustionResult::BREAK;
-        }
-
-        if (!backup_functions.empty() && std::string_view{ctx.instrux.Mnemonic}.starts_with("JMP") && ctx.instrux.IsRipRelative) {
-            SPDLOG_INFO("[UObjectBase] Encountered jmp, using backup function {:x}", backup_functions.back());
-            s_add_object = backup_functions.back();
-            return utility::ExhaustionResult::BREAK;
-        }
-
-        // Examine each call. Check to see if anywhere in its path it calls EnterCriticalSection. This is the right one.
-        if (std::string_view{ctx.instrux.Mnemonic}.starts_with("CALL")) {
-            auto fn = utility::resolve_displacement(ctx.addr);
-
-            if (!fn) {
-                return utility::ExhaustionResult::STEP_OVER;
+        utility::exhaustive_decode((uint8_t*)correct_ref, 1000, [&](utility::ExhaustionContext& ctx) -> utility::ExhaustionResult {
+            if (s_add_object) {
+                return utility::ExhaustionResult::BREAK;
             }
 
-            uint8_t* ip = (uint8_t*)ctx.addr;
+            if (!backup_functions.empty() && std::string_view{ctx.instrux.Mnemonic}.starts_with("JMP") && ctx.instrux.IsRipRelative) {
+                SPDLOG_INFO("[UObjectBase] Encountered jmp, using backup function {:x}", backup_functions.back());
+                s_add_object = backup_functions.back();
+                return utility::ExhaustionResult::BREAK;
+            }
 
-            if (ctx.instrux.IsRipRelative && ip[0] == 0xFF && ip[1] == 0x15) {
-                if (*fn != 0 && fn != ctx.addr && !IsBadReadPtr((void*)*fn, sizeof(void*))) {
-                    const auto real_dest = *(uintptr_t*)*fn;
+            // Examine each call. Check to see if anywhere in its path it calls EnterCriticalSection. This is the right one.
+            if (std::string_view{ctx.instrux.Mnemonic}.starts_with("CALL")) {
+                auto fn = utility::resolve_displacement(ctx.addr);
 
-                    if (real_dest != 0 && real_dest != (uintptr_t)ip && !IsBadReadPtr((void*)real_dest, sizeof(void*))) {
-                        fn = real_dest;
+                if (!fn) {
+                    return utility::ExhaustionResult::STEP_OVER;
+                }
+
+                uint8_t* ip = (uint8_t*)ctx.addr;
+
+                if (ctx.instrux.IsRipRelative && ip[0] == 0xFF && ip[1] == 0x15) {
+                    if (*fn != 0 && fn != ctx.addr && !IsBadReadPtr((void*)*fn, sizeof(void*))) {
+                        const auto real_dest = *(uintptr_t*)*fn;
+
+                        if (real_dest != 0 && real_dest != (uintptr_t)ip && !IsBadReadPtr((void*)real_dest, sizeof(void*))) {
+                            fn = real_dest;
+                        } else {
+                            return utility::ExhaustionResult::STEP_OVER;
+                        }
                     } else {
                         return utility::ExhaustionResult::STEP_OVER;
                     }
-                } else {
+                }
+
+                if (utility::find_string_reference_in_path(*fn, "ClassPrivate", false) || utility::find_string_reference_in_path(*fn, L"ClassPrivate", false)) {
+                    SPDLOG_INFO("[UObjectBase] Skipping callsite because it references ClassPrivate");
                     return utility::ExhaustionResult::STEP_OVER;
                 }
-            }
 
-            if (utility::find_string_reference_in_path(*fn, "ClassPrivate", false) || utility::find_string_reference_in_path(*fn, L"ClassPrivate", false)) {
-                SPDLOG_INFO("[UObjectBase] Skipping callsite because it references ClassPrivate");
-                return utility::ExhaustionResult::STEP_OVER;
-            }
-
-            if (utility::find_string_reference_in_path(*fn, "Assertion failed: %s", false) || utility::find_string_reference_in_path(*fn, L"Assertion failed: %s", false)) {
-                SPDLOG_INFO("[UObjectBase] Skipping callsite because it references Assertion Failed");
-                return utility::ExhaustionResult::STEP_OVER;
-            }
-
-            if (utility::find_string_reference_in_path(*fn, "CRASHED", false) || utility::find_string_reference_in_path(*fn, L"CRASHED", false)) {
-                SPDLOG_INFO("[UObjectBase] Skipping callsite because it references CRASHED");
-                return utility::ExhaustionResult::STEP_OVER;
-            }
-
-            if (utility::find_pointer_in_path(*fn, &DebugBreak, false)) {
-                SPDLOG_INFO("[UObjectBase] Skipping callsite because it calls DebugBreak");
-                return utility::ExhaustionResult::STEP_OVER;
-            }
-
-            if (utility::find_pointer_in_path(*fn, &MessageBoxW, false)) {
-                SPDLOG_INFO("[UObjectBase] Skipping callsite because it calls MessageBoxW");
-                return utility::ExhaustionResult::STEP_OVER;
-            }
-
-            // This is usually the right one, but based on compiler optimizations
-            // it may not be.
-            if (auto resolved = utility::find_pointer_in_path(*fn, &EnterCriticalSection, true); resolved.has_value()) {
-                const auto module = utility::get_module_within(resolved->addr);
-
-                if (module.has_value()) {
-                    SPDLOG_INFO("[UObjectBase] Module: {}", *utility::get_module_path(*module));
-
-                    if (module != sdk::get_ue_module(L"CoreUObject")) {
-                        SPDLOG_INFO("[UObjectBase] Skipping callsite because EnterCriticalSection call is not in CoreUObject");
-                        return utility::ExhaustionResult::STEP_OVER;
-                    }
+                if (utility::find_string_reference_in_path(*fn, "Assertion failed: %s", false) || utility::find_string_reference_in_path(*fn, L"Assertion failed: %s", false)) {
+                    SPDLOG_INFO("[UObjectBase] Skipping callsite because it references Assertion Failed");
+                    return utility::ExhaustionResult::STEP_OVER;
                 }
 
-                bool valid = false;
-                backup_functions.push_back(*fn);
+                if (utility::find_string_reference_in_path(*fn, "CRASHED", false) || utility::find_string_reference_in_path(*fn, L"CRASHED", false)) {
+                    SPDLOG_INFO("[UObjectBase] Skipping callsite because it references CRASHED");
+                    return utility::ExhaustionResult::STEP_OVER;
+                }
 
-                // Now make sure there's an indirect call (non riprel) at least once within the function.
-                // This indirect call is responsible for calling the GUObjectArray FUObjectCreateListener callbacks.
-                utility::exhaustive_decode((uint8_t*)*fn, 200, [&](utility::ExhaustionContext& ctx2) -> utility::ExhaustionResult {
+                if (utility::find_pointer_in_path(*fn, &DebugBreak, false)) {
+                    SPDLOG_INFO("[UObjectBase] Skipping callsite because it calls DebugBreak");
+                    return utility::ExhaustionResult::STEP_OVER;
+                }
+
+                if (utility::find_pointer_in_path(*fn, &MessageBoxW, false)) {
+                    SPDLOG_INFO("[UObjectBase] Skipping callsite because it calls MessageBoxW");
+                    return utility::ExhaustionResult::STEP_OVER;
+                }
+
+                // This is usually the right one, but based on compiler optimizations
+                // it may not be.
+                if (auto resolved = utility::find_pointer_in_path(*fn, &EnterCriticalSection, true); resolved.has_value()) {
+                    const auto module = utility::get_module_within(resolved->addr);
+
+                    if (module.has_value()) {
+                        const auto module_path = utility::get_module_path(*module).value_or("unknown module");
+                        SPDLOG_INFO("[UObjectBase] Module: {}", module_path);
+
+                        if (module != sdk::get_ue_module(L"CoreUObject")) {
+                            SPDLOG_INFO("[UObjectBase] Skipping callsite because EnterCriticalSection call is not in CoreUObject (was in {})", module_path);
+                            return utility::ExhaustionResult::STEP_OVER;
+                        }
+                    }
+
+                    bool valid = false;
+                    backup_functions.push_back(*fn);
+
+                    // Now make sure there's an indirect call (non riprel) at least once within the function.
+                    // This indirect call is responsible for calling the GUObjectArray FUObjectCreateListener callbacks.
+                    utility::exhaustive_decode((uint8_t*)*fn, 200, [&](utility::ExhaustionContext& ctx2) -> utility::ExhaustionResult {
+                        if (valid) {
+                            return utility::ExhaustionResult::BREAK;
+                        }
+
+                        // Look into using this as a fallback, to add the FUObjectCreateListener callback if we are unable to hook for some reason.
+                        if (std::string_view{ctx2.instrux.Mnemonic}.starts_with("CALL") && ctx2.instrux.BranchInfo.IsIndirect && !ctx2.instrux.IsRipRelative) {
+                            SPDLOG_INFO("[UObjectBase] Found indirect call at 0x{:X}", ctx2.addr);
+                            valid = true;
+
+                            return utility::ExhaustionResult::BREAK;
+                        }
+
+                        if (std::string_view{ctx2.instrux.Mnemonic}.starts_with("CALL")) {
+                            return utility::ExhaustionResult::STEP_OVER;
+                        }
+
+                        return utility::ExhaustionResult::CONTINUE;
+                    });
+
                     if (valid) {
+                        s_add_object = fn;
+                        SPDLOG_INFO("[UObjectBase] Found AddObject via EnterCriticalSection reference: 0x{:x}", *s_add_object);
                         return utility::ExhaustionResult::BREAK;
                     }
-
-                    // Look into using this as a fallback, to add the FUObjectCreateListener callback if we are unable to hook for some reason.
-                    if (std::string_view{ctx2.instrux.Mnemonic}.starts_with("CALL") && ctx2.instrux.BranchInfo.IsIndirect && !ctx2.instrux.IsRipRelative) {
-                        SPDLOG_INFO("[UObjectBase] Found indirect call at 0x{:X}", ctx2.addr);
-                        valid = true;
-
-                        return utility::ExhaustionResult::BREAK;
-                    }
-
-                    if (std::string_view{ctx2.instrux.Mnemonic}.starts_with("CALL")) {
-                        return utility::ExhaustionResult::STEP_OVER;
-                    }
-
-                    return utility::ExhaustionResult::CONTINUE;
-                });
-
-                if (valid) {
-                    s_add_object = fn;
-                    SPDLOG_INFO("[UObjectBase] Found AddObject via EnterCriticalSection reference: 0x{:x}", *s_add_object);
-                    return utility::ExhaustionResult::BREAK;
                 }
+
+                return utility::ExhaustionResult::STEP_OVER;
             }
 
-            return utility::ExhaustionResult::STEP_OVER;
-        }
+            return utility::ExhaustionResult::CONTINUE;
+        });
 
-        return utility::ExhaustionResult::CONTINUE;
-    });
+        if (s_add_object) {
+            break;
+        }
+    }
 
     if (!s_add_object && !backup_functions.empty()) {
         SPDLOG_INFO("[UObjectBase] Using first backup function, unable to fully verify");
