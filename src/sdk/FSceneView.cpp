@@ -118,8 +118,10 @@ void FSceneViewInitOptionsBase::update_offsets(FSceneViewInitOptionsBase* option
     static_assert(UE56_STEREO_PASS_DELTA == 0x68, "FSceneViewInitOptions UE5.6+ stereo_pass delta is not 0x68");
 
     s_stereo_pass_offset = *s_view_family_offset + (is_ue56_or_newer() ? UE56_STEREO_PASS_DELTA : UE4_UE55_STEREO_PASS_DELTA);
+    s_world_to_meters_offset = *s_stereo_pass_offset + 8;
 
     SPDLOG_INFO("[FSceneViewInitOptions] Found stereo pass offset at {:x}", *s_stereo_pass_offset);
+    SPDLOG_INFO("[FSceneViewInitOptions] Found world-to-meters offset at {:x}", *s_world_to_meters_offset);
 }
 
 void FSceneView::constructor(const FSceneViewInitOptions* options) {
