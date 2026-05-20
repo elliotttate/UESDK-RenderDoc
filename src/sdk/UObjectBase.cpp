@@ -569,6 +569,10 @@ void UObjectBase::update_offsets_post_uobjectarray() {
                         }
                     }
                 }
+
+                if (correct_ref) {
+                    break;
+                }
             }
         }
 
