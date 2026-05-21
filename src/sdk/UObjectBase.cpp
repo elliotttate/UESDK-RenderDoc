@@ -5,6 +5,7 @@
 #include <utility/Scan.hpp>
 #include <utility/String.hpp>
 #include <utility/Module.hpp>
+#include <utility/ScopeGuard.hpp>
 
 #include <tracy/Tracy.hpp>
 
@@ -450,7 +451,8 @@ void UObjectBase::update_offsets_post_uobjectarray() {
 
     for (auto ref : vtable_references) {
         if (utility::find_mnemonic_in_path(ref + 4, 100, "CALL", false)) {
-            SPDLOG_INFO("[UObjectBase] Vtable reference: 0x{:X}", ref);
+            const auto rel = ref - (uintptr_t)utility::get_module_within(ref).value_or(nullptr);
+            SPDLOG_INFO("[UObjectBase] Vtable reference: 0x{:X} ({:X})", ref, rel);
         }
     }
 
@@ -582,6 +584,9 @@ void UObjectBase::update_offsets_post_uobjectarray() {
     for (const auto& correct_ref : correct_ref_candidates) {
         SPDLOG_INFO("[UObjectBase] Examining reference at 0x{:X}", correct_ref);
 
+        bool last_edx_dec = false;
+        bool last_rcx_global_lea = false;
+
         utility::exhaustive_decode((uint8_t*)correct_ref, 1000, [&](utility::ExhaustionContext& ctx) -> utility::ExhaustionResult {
             if (s_add_object) {
                 return utility::ExhaustionResult::BREAK;
@@ -590,11 +595,59 @@ void UObjectBase::update_offsets_post_uobjectarray() {
             if (!backup_functions.empty() && std::string_view{ctx.instrux.Mnemonic}.starts_with("JMP") && ctx.instrux.IsRipRelative) {
                 SPDLOG_INFO("[UObjectBase] Encountered jmp, using backup function {:x}", backup_functions.back());
                 s_add_object = backup_functions.back();
+                last_edx_dec = false;
+                last_rcx_global_lea = false;
                 return utility::ExhaustionResult::BREAK;
+            }
+
+            // If we're starting a new branch, clear out edx dec and rcx global lea.
+            if (ctx.branch_start == ctx.addr) {
+                last_edx_dec = false;
+                last_rcx_global_lea = false;
+                SPDLOG_INFO("[UObjectBase] Starting new branch at 0x{:X}, clearing state", ctx.branch_start);
+            }
+
+            // These filter out incorrect candidates for AddObject.
+            // The function these precede are something related to the name table
+            // Not related to AddObject, but are called WITHIN AddObject.
+            // In the inlined scenario, there's a function that gets called near the end
+            // of (the inlined) AddObject we can substite as AddObject.
+            if (std::string_view{ctx.instrux.Mnemonic} == "DEC" && 
+                ctx.instrux.Operands[0].Type == ND_OP_REG && 
+                ctx.instrux.Operands[0].Info.Register.Reg == NDR_RDX)
+            {
+                last_edx_dec = true;
+            } else if (std::string_view{ctx.instrux.Mnemonic} == "LEA" && 
+                ctx.instrux.Operands[0].Type == ND_OP_REG && 
+                ctx.instrux.Operands[0].Info.Register.Reg == NDR_RCX && 
+                ctx.instrux.IsRipRelative)
+            {
+                last_rcx_global_lea = true;
+            }
+            else {
+                // If anything else writes to rcx/rdx, then clear out the state.
+                if (ctx.instrux.Operands[0].Access.Write && ctx.instrux.Operands[0].Type == ND_OP_REG) 
+                {
+                    if (ctx.instrux.Operands[0].Info.Register.Reg == NDR_RCX) {
+                        last_rcx_global_lea = false; // if rcx is written to, then it's not the rcx global lea we are looking for.
+                    } else if (ctx.instrux.Operands[0].Info.Register.Reg == NDR_RDX) {
+                        last_edx_dec = false; // if edx is written to, then it's not the edx dec we are looking for.
+                    }
+                }
             }
 
             // Examine each call. Check to see if anywhere in its path it calls EnterCriticalSection. This is the right one.
             if (std::string_view{ctx.instrux.Mnemonic}.starts_with("CALL")) {
+                auto _ = utility::ScopeGuard{[&] {
+                    last_edx_dec = false;
+                    last_rcx_global_lea = false;
+                }};
+
+                if (last_edx_dec && last_rcx_global_lea) {
+                    SPDLOG_INFO("[UObjectBase] Skipping call because it loads a global and decrements edx beforehand; not AddObject");
+                    return utility::ExhaustionResult::STEP_OVER;
+                }
+
                 auto fn = utility::resolve_displacement(ctx.addr);
 
                 if (!fn) {
