@@ -34,9 +34,13 @@ void AController::set_control_rotation(const glm::vec3& newrotation) {
 
 glm::vec3 AController::get_control_rotation() {
     static const auto func = static_class()->find_function(L"GetControlRotation");
-    const auto frotator = sdk::ScriptVector::static_struct();
+    const auto frotator = sdk::ScriptRotator::static_struct();
+    const auto fallback_vector = frotator != nullptr ? nullptr : sdk::ScriptVector::static_struct();
 
-    const auto is_ue5 = frotator->get_struct_size() == sizeof(glm::vec<3, double>);
+    const auto rotator_size = frotator != nullptr
+        ? frotator->get_struct_size()
+        : (fallback_vector != nullptr ? fallback_vector->get_struct_size() : sizeof(glm::vec3));
+    const auto is_ue5 = rotator_size == sizeof(glm::vec<3, double>);
     std::vector<uint8_t> params{};
 
     // add a vec3
