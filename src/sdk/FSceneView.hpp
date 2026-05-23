@@ -159,15 +159,41 @@ struct FSceneViewInitOptionsUE56T : public FSceneViewProjectionDataUE5T<T> {
     uint32_t stereo_pass{};
 };
 
+template <typename T>
+struct FSceneViewInitOptionsUE58T : public FSceneViewProjectionDataUE5T<T> {
+    FSceneViewFamily* family{nullptr};
+    FSceneViewStateInterface* scene_view_state{nullptr};
+    FSceneViewStateInterface* exposure_scene_view_state{nullptr};
+
+    // FSceneViewOwner in UE5.6+.
+    uint32_t actor_unique_id{};
+    uint32_t actor_unique_id_pad{};
+    void* actor{};
+
+    int32_t player_index{};
+
+    void* view_element_drawer{};
+
+    // FLinearColor
+    float background_color[4]{};
+    float overlay_color[4]{};
+    float color_scale[4]{};
+    float skylight_scale[4]{};
+
+    // EStereoscopicPass
+    uint32_t stereo_pass{};
+};
+
 using FSceneViewInitOptions = FSceneViewInitOptionsT<float>;
 using FSceneViewInitOptionsUE4 = FSceneViewInitOptionsT<float>;
 using FSceneViewInitOptionsUE5 = FSceneViewInitOptionsUE5T<double>;
 using FSceneViewInitOptionsUE56 = FSceneViewInitOptionsUE56T<double>;
+using FSceneViewInitOptionsUE58 = FSceneViewInitOptionsUE58T<double>;
 
 struct FSceneView {
     sdk::FSceneViewFamily* get_view_family() const {
         // FSceneView inherits FSceneViewFixLayout, which has a virtual destructor
-        // in UE 5.6/5.7, so the Family pointer follows the vtable.
+        // in UE 5.6+, so the Family pointer follows the vtable.
         return *(sdk::FSceneViewFamily**)((uintptr_t)this + sizeof(void*));
     }
 

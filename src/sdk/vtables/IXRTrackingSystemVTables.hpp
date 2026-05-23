@@ -828,6 +828,22 @@ public:
 }
 
 namespace ue5_8 {
+class IStereoRenderingVT : public ue5_7::IStereoRenderingVT {
+public:
+    static IStereoRenderingVT& get() {
+        static IStereoRenderingVT instance;
+        return instance;
+    }
+
+    // UE 5.8 removed IStereoRendering::InitCanvasFromView, shifting the
+    // render-texture and render-target-manager slots down by one from UE 5.6/5.7.
+    std::optional<size_t> RenderTexture_RenderThread_index() const override { return 13; }
+    std::optional<size_t> RenderTexture_RenderThread_RDG_index() const override { return 14; }
+    std::optional<size_t> GetRenderTargetManager_index() const override { return 15; }
+};
+}
+
+namespace ue5_8 {
 class IXRTrackingSystemVT : public ue5_7::IXRTrackingSystemVT {
 public:
     static IXRTrackingSystemVT& get() {
