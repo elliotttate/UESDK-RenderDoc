@@ -23,6 +23,7 @@ protected:
     static inline uint32_t s_next_offset{0x28}; // not correct always, we bruteforce it later
 
     friend class UStruct;
+    friend void apply_ue56_pdb_layout_preset();
 };
 
 class UStruct : public UField {
@@ -74,6 +75,7 @@ protected:
     static inline uint32_t s_min_alignment_offset{0x54}; // not correct always, we bruteforce it later
 
     friend class UField;
+    friend void apply_ue56_pdb_layout_preset();
 };
 
 class UClass : public UStruct {
@@ -93,6 +95,8 @@ public:
 protected:
     static inline bool s_attempted_update_offsets{false};
     static inline uint32_t s_default_object_offset{0x118}; // not correct always, we bruteforce it later
+
+    friend void apply_ue56_pdb_layout_preset();
 };
 
 class UScriptStruct : public UStruct {
@@ -123,5 +127,7 @@ public:
 protected:
     static inline bool s_attempted_update_offsets{false};
     static inline uint32_t s_struct_ops_offset{0xB8}; // not correct always, we bruteforce it later
+
+    friend void apply_ue56_pdb_layout_preset();
 };
 }
