@@ -20,5 +20,6 @@ private:
 
     friend class UStruct;
     friend class FProperty;
+    friend void apply_ue56_pdb_layout_preset();
 };
 }

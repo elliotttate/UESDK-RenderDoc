@@ -150,5 +150,6 @@ private:
     static inline uint32_t s_function_flags_offset{0x0}; // idk
 
     friend class UStruct;
+    friend void apply_ue56_pdb_layout_preset();
 };
 }
