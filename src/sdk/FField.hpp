@@ -39,5 +39,6 @@ protected:
     static inline bool s_uses_ufield_only{false};
 
     friend class UStruct;
+    friend void apply_ue56_pdb_layout_preset();
 };
 }

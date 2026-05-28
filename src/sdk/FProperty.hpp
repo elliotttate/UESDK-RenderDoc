@@ -61,5 +61,6 @@ protected:
     friend class UStruct;
     friend class UProperty;
     friend class FStructProperty;
+    friend void apply_ue56_pdb_layout_preset();
 };
 }
