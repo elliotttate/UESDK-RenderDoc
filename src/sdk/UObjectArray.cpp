@@ -7,6 +7,7 @@
 #include <spdlog/spdlog.h>
 #include <utility/Scan.hpp>
 #include <utility/String.hpp>
+#include <utility/Module.hpp>
 
 #include <tracy/Tracy.hpp>
 
@@ -21,6 +22,7 @@
 #include "UFunction.hpp"
 #include "FName.hpp"
 #include "FField.hpp"
+#include "FProperty.hpp"
 #include "FStructProperty.hpp"
 #include "FBoolProperty.hpp"
 #include "FObjectProperty.hpp"
@@ -31,7 +33,64 @@
 #include "Utility.hpp"
 
 namespace sdk {
+void apply_ue56_pdb_layout_preset() {
+    // Deadzone Rogue is UE 5.6.1 and the retail UObject probing path can walk a
+    // bad FName/Outer layout before the engine PDB-known values are applied.
+    UObjectBase::s_object_flags_offset = 0x08;
+    UObjectBase::s_internal_index_offset = 0x0C;
+    UObjectBase::s_class_private_offset = 0x10;
+    UObjectBase::s_fname_offset = 0x18;
+    UObjectBase::s_outer_private_offset = 0x28;
+    UObjectBase::s_attempted_update_offsets = true;
+
+    // UE 5.6.1 reflection layout from UnrealEditor-Engine.pdb.
+    UField::s_next_offset = 0x30;
+    UField::s_attempted_update_offsets = true;
+
+    UStruct::s_super_struct_offset = 0x38;
+    UStruct::s_children_offset = 0x40;
+    UStruct::s_child_properties_offset = 0x48;
+    UStruct::s_properties_size_offset = 0x50;
+    UStruct::s_min_alignment_offset = 0x54;
+    UStruct::s_attempted_update_offsets = true;
+
+    UClass::s_default_object_offset = 0x160;
+    UClass::s_attempted_update_offsets = true;
+
+    UScriptStruct::s_struct_ops_offset = 0xD8;
+    UScriptStruct::s_attempted_update_offsets = true;
+
+    FField::s_class_offset = 0x08;
+    FField::s_next_offset = 0x18;
+    FField::s_name_offset = 0x20;
+    FField::s_uses_ufield_only = false;
+    FField::s_attempted_update_offsets = true;
+    FFieldClass::s_name_offset = 0x00;
+
+    FProperty::s_property_flags_offset = 0x40;
+    FProperty::s_offset_offset = 0x50;
+    FProperty::s_attempted_update_offsets = true;
+
+    UProperty::s_offset_offset = 0x50;
+    UProperty::s_attempted_update_offsets = true;
+
+    UFunction::s_function_flags_offset = 0xD0;
+    UFunction::s_native_function_offset = 0x100;
+    UFunction::s_attempted_update_offsets = true;
+
+    FName::s_checked_case_preserving = true;
+}
+
 namespace {
+bool should_use_deadzone_ue56_pdb_layout() {
+    static const bool result = []() {
+        const auto exe_path = utility::get_module_pathw(utility::get_executable());
+        return exe_path && exe_path->find(L"DeadzoneSteam-Win64-Shipping") != std::wstring::npos;
+    }();
+
+    return result;
+}
+
 bool is_plausible_uobject(const sdk::UObjectBase* object) {
     if (object == nullptr || (uintptr_t)object < 0x10000 || ((uintptr_t)object & (sizeof(void*) - 1)) != 0) {
         return false;
@@ -615,15 +674,22 @@ FUObjectArray* FUObjectArray::get() try {
         // do an initial first pass as a test
         SPDLOG_INFO("[FUObjectArray::get] {} objects", result->get_object_count());
 
-        try {
-            if (auto item = result->get_object(0); item != nullptr) {
-                if (const auto object = get_valid_object(item); object != nullptr) {
-                    const auto next_object = find_next_initialized_object(result, 1);
-                    object->update_offsets(next_object);
+        const auto using_deadzone_ue56_pdb_layout = should_use_deadzone_ue56_pdb_layout();
+
+        if (using_deadzone_ue56_pdb_layout) {
+            apply_ue56_pdb_layout_preset();
+            SPDLOG_WARN("[Deadzone][UESDK] Applied UE5.6.1 PDB-known UObject/reflection layout; skipping unsafe runtime offset bruteforce");
+        } else {
+            try {
+                if (auto item = result->get_object(0); item != nullptr) {
+                    if (const auto object = get_valid_object(item); object != nullptr) {
+                        const auto next_object = find_next_initialized_object(result, 1);
+                        object->update_offsets(next_object);
+                    }
                 }
+            } catch(...) {
+                SPDLOG_ERROR("[FUObjectArray::get] Failed to update offsets");
             }
-        } catch(...) {
-            SPDLOG_ERROR("[FUObjectArray::get] Failed to update offsets");
         }
 
         // Check if we have the chunk size right...
@@ -744,6 +810,12 @@ FUObjectArray* FUObjectArray::get() try {
         }
 
         ZoneScopedN("FUObjectArray::get static init phase 2");
+
+        if (should_use_deadzone_ue56_pdb_layout()) {
+            apply_ue56_pdb_layout_preset();
+            SPDLOG_WARN("[Deadzone][UESDK] Skipping phase-2 reflection bruteforce; using UE5.6.1 PDB-known layout");
+            return result;
+        }
 
         // Attempt to find the SuperStruct offset
         sdk::UClass::update_offsets();

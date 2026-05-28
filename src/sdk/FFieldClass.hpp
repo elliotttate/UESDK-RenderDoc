@@ -14,5 +14,6 @@ private:
     static inline uint32_t s_name_offset{0}; // no vtable afaik so its 0
 
     friend class UStruct;
+    friend void apply_ue56_pdb_layout_preset();
 };
 }
