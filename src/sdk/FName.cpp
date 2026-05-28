@@ -634,7 +634,21 @@ std::wstring FName::to_string() const {
     }
 
     if (buffer.data != nullptr && buffer.count > 0) {
-        return buffer.data;
+        constexpr int32_t MAX_SAFE_FNAME_CHARS = 4096;
+
+        if (buffer.count > MAX_SAFE_FNAME_CHARS ||
+            buffer.capacity < buffer.count ||
+            IsBadReadPtr(buffer.data, sizeof(wchar_t) * static_cast<size_t>(buffer.count)))
+        {
+            return std::wstring{};
+        }
+
+        auto length = 0;
+        while (length < buffer.count && buffer.data[length] != L'\0') {
+            ++length;
+        }
+
+        return std::wstring{buffer.data, buffer.data + length};
     }
 
     return std::wstring{};

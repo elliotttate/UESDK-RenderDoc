@@ -101,5 +101,6 @@ private:
     static inline uint32_t s_process_event_index{0};
 
     friend class UStruct;
+    friend void apply_ue56_pdb_layout_preset();
 };
 }
