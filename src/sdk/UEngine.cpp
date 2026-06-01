@@ -143,13 +143,38 @@ UWorld* UEngine::get_world() {
         return nullptr;
     }
 
-    const auto viewport_client = localplayer->get_property<sdk::UObject*>(L"ViewportClient");
+    auto get_world_from_viewport_client = [](sdk::UObject* viewport_client) -> sdk::UWorld* {
+        if (viewport_client == nullptr) {
+            return nullptr;
+        }
 
-    if (viewport_client == nullptr) {
+        const auto world_data = viewport_client->get_property_data(L"World");
+
+        if (world_data == nullptr) {
+            return nullptr;
+        }
+
+        return *(sdk::UWorld**)world_data;
+    };
+
+    // UE 5.8 added ULocalPlayer::ViewportClientOverride. Prefer it when it
+    // exists, but fall back to the legacy ViewportClient if the override is
+    // absent or does not expose a reflected World pointer.
+    if (const auto override_data = localplayer->get_property_data(L"ViewportClientOverride"); override_data != nullptr) {
+        if (const auto override_viewport_client = *(sdk::UObject**)override_data; override_viewport_client != nullptr) {
+            if (const auto world = get_world_from_viewport_client(override_viewport_client); world != nullptr) {
+                return world;
+            }
+        }
+    }
+
+    const auto viewport_client_data = localplayer->get_property_data(L"ViewportClient");
+
+    if (viewport_client_data == nullptr) {
         return nullptr;
     }
 
-    return viewport_client->get_property<sdk::UWorld*>(L"World");
+    return get_world_from_viewport_client(*(sdk::UObject**)viewport_client_data);
 }
 
 void UEngine::exec(UWorld* world, std::wstring_view command, void* output_device) {
