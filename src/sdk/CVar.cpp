@@ -91,11 +91,12 @@ bool uses_resolved_console_context_set() {
 
             if (str_version != "0.00") {
                 return str_version.starts_with("5.7") ||
-                    str_version.starts_with("5.8") ||
-                    str_version.starts_with("5.9");
+                    str_version.starts_with("5.8");
             }
 
-            return disk_version.dwFileVersionMS >= 0x50007;
+            const auto major = HIWORD(disk_version.dwFileVersionMS);
+            const auto minor = LOWORD(disk_version.dwFileVersionMS);
+            return major == 5 && (minor == 7 || minor == 8);
         } catch (...) {
             return false;
         }
