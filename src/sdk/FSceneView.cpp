@@ -19,7 +19,8 @@ namespace {
 enum class FSceneViewInitLayout {
     UE4_UE55,
     UE56_UE57,
-    UE58Plus,
+    UE58,
+    UnsupportedNewer,
 };
 
 FSceneViewInitLayout get_scene_view_init_layout() {
@@ -31,19 +32,27 @@ FSceneViewInitLayout get_scene_view_init_layout() {
         }
 
         if (version.starts_with(L"5.8")) {
-            return FSceneViewInitLayout::UE58Plus;
+            return FSceneViewInitLayout::UE58;
         }
 
         if (version.starts_with(L"5.6") || version.starts_with(L"5.7")) {
             return FSceneViewInitLayout::UE56_UE57;
         }
 
+        if (version.starts_with(L"5.9") || version.starts_with(L"6.")) {
+            return FSceneViewInitLayout::UnsupportedNewer;
+        }
+
         const auto file_version = sdk::get_file_version_info();
         const auto major = HIWORD(file_version.dwFileVersionMS);
         const auto minor = LOWORD(file_version.dwFileVersionMS);
 
-        if (major > 5 || (major == 5 && minor >= 8)) {
-            return FSceneViewInitLayout::UE58Plus;
+        if (major == 5 && minor == 8) {
+            return FSceneViewInitLayout::UE58;
+        }
+
+        if (major > 5 || (major == 5 && minor > 8)) {
+            return FSceneViewInitLayout::UnsupportedNewer;
         }
 
         if (major == 5 && (minor == 6 || minor == 7)) {
@@ -144,15 +153,18 @@ void FSceneViewInitOptionsBase::update_offsets(FSceneViewInitOptionsBase* option
 
     static_assert(UE4_UE55_STEREO_PASS_DELTA == 0x58, "FSceneViewInitOptions UE4/UE5.0-5.5 stereo_pass delta is not 0x58");
     static_assert(UE56_STEREO_PASS_DELTA == 0x68, "FSceneViewInitOptions UE5.6+ stereo_pass delta is not 0x68");
-    static_assert(UE58_STEREO_PASS_DELTA == 0x78, "FSceneViewInitOptions UE5.8+ stereo_pass delta is not 0x78");
+    static_assert(UE58_STEREO_PASS_DELTA == 0x78, "FSceneViewInitOptions UE5.8 stereo_pass delta is not 0x78");
 
     switch (get_scene_view_init_layout()) {
-    case FSceneViewInitLayout::UE58Plus:
+    case FSceneViewInitLayout::UE58:
         s_stereo_pass_offset = *s_view_family_offset + UE58_STEREO_PASS_DELTA;
         break;
     case FSceneViewInitLayout::UE56_UE57:
         s_stereo_pass_offset = *s_view_family_offset + UE56_STEREO_PASS_DELTA;
         break;
+    case FSceneViewInitLayout::UnsupportedNewer:
+        SPDLOG_ERROR("[FSceneViewInitOptions] Engine version is newer than the validated UE5.8 layout; leaving stereo offsets unset");
+        return;
     case FSceneViewInitLayout::UE4_UE55:
     default:
         s_stereo_pass_offset = *s_view_family_offset + UE4_UE55_STEREO_PASS_DELTA;
