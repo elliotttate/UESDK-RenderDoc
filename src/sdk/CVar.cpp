@@ -64,11 +64,28 @@ std::unordered_map<void*, bool> g_bad_console_setter_vtables{};
 std::unordered_map<void*, bool> g_failed_console_vtable_resolutions{};
 
 constexpr uint32_t MAX_REASONABLE_CONSOLE_VTABLE_INDEX = 128;
+constexpr uint32_t UE55_CONSOLE_AS_COMMAND_INDEX = 16;
+constexpr uint32_t UE55_CONSOLE_RELEASE_INDEX = 18;
+constexpr uint32_t UE55_CONSOLE_SET_INDEX = 19;
+constexpr uint32_t UE55_CONSOLE_GET_INT_INDEX = 22;
+constexpr uint32_t UE55_CONSOLE_GET_FLOAT_INDEX = 23;
+constexpr uint32_t UE56_CONSOLE_AS_COMMAND_INDEX = 16;
+constexpr uint32_t UE56_CONSOLE_RELEASE_INDEX = 20;
+constexpr uint32_t UE56_CONSOLE_SET_INDEX = 21;
+constexpr uint32_t UE56_CONSOLE_GET_INT_INDEX = 24;
+constexpr uint32_t UE56_CONSOLE_GET_FLOAT_INDEX = 25;
 constexpr uint32_t UE57_CONSOLE_RESOLVE_CONTEXT_INDEX = 21;
 constexpr uint32_t UE57_CONSOLE_SET_INDEX = 22;
 constexpr uint32_t UE57_CONSOLE_GET_INT_INDEX = 25;
 constexpr uint32_t UE57_CONSOLE_GET_FLOAT_INDEX = 26;
 constexpr size_t UE57_CONSOLE_REQUIRED_VTABLE_ENTRIES = UE57_CONSOLE_GET_FLOAT_INDEX + 1;
+
+enum class ConsoleInterfaceVersion {
+    LEGACY,
+    UE55,
+    UE56,
+    UE57_PLUS,
+};
 
 struct UE57ConsoleResolvedContext {
     uint32_t flags{};
@@ -83,19 +100,50 @@ bool is_reasonable_console_vtable_index(uint32_t index) {
     return index < MAX_REASONABLE_CONSOLE_VTABLE_INDEX;
 }
 
-bool is_ue_5_7() {
+ConsoleInterfaceVersion get_console_interface_version() {
     static const auto result = []() {
         try {
             const auto disk_version = sdk::get_file_version_info();
             const auto str_version = utility::narrow(sdk::search_for_version(utility::get_executable()).value_or(L"0.00"));
 
             if (str_version != "0.00") {
-                return str_version.starts_with("5.7");
+                if (str_version.starts_with("5.8") || str_version.starts_with("5.7")) {
+                    return ConsoleInterfaceVersion::UE57_PLUS;
+                }
+
+                if (str_version.starts_with("5.6")) {
+                    return ConsoleInterfaceVersion::UE56;
+                }
+
+                if (str_version.starts_with("5.5")) {
+                    return ConsoleInterfaceVersion::UE55;
+                }
+
+                return ConsoleInterfaceVersion::LEGACY;
             }
 
-            return disk_version.dwFileVersionMS == 0x50007;
+            const auto major = HIWORD(disk_version.dwFileVersionMS);
+            const auto minor = LOWORD(disk_version.dwFileVersionMS);
+
+            if (major != 5) {
+                return ConsoleInterfaceVersion::LEGACY;
+            }
+
+            if (minor >= 7) {
+                return ConsoleInterfaceVersion::UE57_PLUS;
+            }
+
+            if (minor == 6) {
+                return ConsoleInterfaceVersion::UE56;
+            }
+
+            if (minor == 5) {
+                return ConsoleInterfaceVersion::UE55;
+            }
+
+            return ConsoleInterfaceVersion::LEGACY;
         } catch (...) {
-            return false;
+            return ConsoleInterfaceVersion::LEGACY;
         }
     }();
 
@@ -141,8 +189,56 @@ bool console_vtable_entries_share_module(void** vtable, std::initializer_list<ui
     return true;
 }
 
+std::optional<IConsoleObject::VtableInfo> try_locate_ue55_56_console_object_vtable(void** vtable) {
+    const auto version = get_console_interface_version();
+
+    if (version != ConsoleInterfaceVersion::UE55 && version != ConsoleInterfaceVersion::UE56) {
+        return std::nullopt;
+    }
+
+    const auto as_command_index = UE55_CONSOLE_AS_COMMAND_INDEX;
+    const auto release_index = version == ConsoleInterfaceVersion::UE56
+        ? UE56_CONSOLE_RELEASE_INDEX
+        : UE55_CONSOLE_RELEASE_INDEX;
+
+    // Console commands end immediately after Execute, so only validate the
+    // common IConsoleObject portion here. Variable-only slots are validated
+    // immediately before Get/Set calls.
+    if (!console_vtable_entries_share_module(vtable, {0, as_command_index, release_index})) {
+        return std::nullopt;
+    }
+
+    IConsoleObject::VtableInfo info{};
+    info.as_console_command_index = as_command_index;
+    info.release_index = release_index;
+    info.execute_index = release_index + 1;
+    info.set_vtable_index = version == ConsoleInterfaceVersion::UE56
+        ? UE56_CONSOLE_SET_INDEX
+        : UE55_CONSOLE_SET_INDEX;
+    info.get_int_vtable_index = version == ConsoleInterfaceVersion::UE56
+        ? UE56_CONSOLE_GET_INT_INDEX
+        : UE55_CONSOLE_GET_INT_INDEX;
+    info.get_float_vtable_index = version == ConsoleInterfaceVersion::UE56
+        ? UE56_CONSOLE_GET_FLOAT_INDEX
+        : UE55_CONSOLE_GET_FLOAT_INDEX;
+    info.uses_tagged_set_context = true;
+
+    SPDLOG_INFO(
+        "Detected UE 5.{} IConsoleObject layout: vtable={:x}, AsCommand={}, Release={}, Set={}, GetInt={}, GetFloat={}",
+        version == ConsoleInterfaceVersion::UE56 ? 6 : 5,
+        (uintptr_t)vtable,
+        info.as_console_command_index,
+        info.release_index,
+        info.set_vtable_index,
+        info.get_int_vtable_index,
+        info.get_float_vtable_index
+    );
+
+    return info;
+}
+
 std::optional<IConsoleObject::VtableInfo> try_locate_ue57_console_variable_vtable(void** vtable) {
-    if (!is_ue_5_7() || vtable == nullptr ||
+    if (get_console_interface_version() != ConsoleInterfaceVersion::UE57_PLUS || vtable == nullptr ||
         IsBadReadPtr(vtable, sizeof(void*) * UE57_CONSOLE_REQUIRED_VTABLE_ENTRIES) == TRUE) {
         return std::nullopt;
     }
@@ -179,7 +275,7 @@ std::optional<IConsoleObject::VtableInfo> try_locate_ue57_console_variable_vtabl
     info.uses_ue57_resolved_set_context = true;
 
     SPDLOG_INFO(
-        "Detected UE 5.7 IConsoleVariable vtable: vtable={:x}, Set={}, GetInt={}, GetFloat={}",
+        "Detected UE 5.7+ IConsoleVariable vtable: vtable={:x}, Set={}, GetInt={}, GetFloat={}",
         (uintptr_t)vtable,
         info.set_vtable_index,
         info.get_int_vtable_index,
@@ -1023,7 +1119,7 @@ bool IConsoleVariable::Set(const wchar_t* value, uint32_t set_by_flags) {
 
     if (info->uses_ue57_resolved_set_context) {
         using UE57SetFn = void(__fastcall*)(IConsoleVariable*, const wchar_t*, const UE57ConsoleResolvedContext*);
-        const auto func = get_valid_console_vfunc<UE57SetFn>(this, info->set_vtable_index, "UE 5.7 IConsoleVariable::Set");
+        const auto func = get_valid_console_vfunc<UE57SetFn>(this, info->set_vtable_index, "UE 5.7+ IConsoleVariable::Set");
 
         if (func == nullptr) {
             mark_bad_console_setter_vtable(vtable);
@@ -1036,7 +1132,28 @@ bool IConsoleVariable::Set(const wchar_t* value, uint32_t set_by_flags) {
             func(this, value, &context);
             return true;
         } __except(EXCEPTION_EXECUTE_HANDLER) {
-            SPDLOG_ERROR("Structured exception while calling UE 5.7 IConsoleVariable::Set()");
+            SPDLOG_ERROR("Structured exception while calling UE 5.7+ IConsoleVariable::Set()");
+            mark_bad_console_setter_vtable(vtable);
+            return false;
+        }
+    }
+
+    if (info->uses_tagged_set_context) {
+        // UE 5.5/5.6 append an FName tag to Set(). FName is an 8-byte value in
+        // these versions, and NAME_None is represented by all-zero bits.
+        using TaggedSetFn = void(__fastcall*)(IConsoleVariable*, const wchar_t*, uint32_t, uint64_t);
+        const auto func = get_valid_console_vfunc<TaggedSetFn>(this, info->set_vtable_index, "UE 5.5/5.6 IConsoleVariable::Set");
+
+        if (func == nullptr) {
+            mark_bad_console_setter_vtable(vtable);
+            return false;
+        }
+
+        __try {
+            func(this, value, set_by_flags, 0);
+            return true;
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            SPDLOG_ERROR("Structured exception while calling UE 5.5/5.6 IConsoleVariable::Set()");
             mark_bad_console_setter_vtable(vtable);
             return false;
         }
@@ -1228,6 +1345,12 @@ std::optional<IConsoleObject::VtableInfo> IConsoleObject::locate_vtable_indices(
         s_vtable_infos[vtable] = *ue57_info;
         clear_failed_console_vtable_resolution((void*)vtable);
         return *ue57_info;
+    }
+
+    if (const auto ue55_56_info = try_locate_ue55_56_console_object_vtable((void**)vtable)) {
+        s_vtable_infos[vtable] = *ue55_56_info;
+        clear_failed_console_vtable_resolution((void*)vtable);
+        return *ue55_56_info;
     }
 
     if (has_failed_console_vtable_resolution((void*)vtable)) {

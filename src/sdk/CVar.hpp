@@ -89,6 +89,7 @@ struct IConsoleObject {
         uint32_t set_vtable_index{};
         uint32_t get_int_vtable_index{};
         uint32_t get_float_vtable_index{};
+        bool uses_tagged_set_context{};
         bool uses_ue57_resolved_set_context{};
     };
 
