@@ -1,7 +1,9 @@
-#include <algorithm>
 #include <array>
+#include <cstddef>
+#include <initializer_list>
 #include <string_view>
-#include <unordered_set>
+#include <mutex>
+#include <unordered_map>
 
 #include <spdlog/spdlog.h>
 #include <utility/Scan.hpp>
@@ -19,13 +21,405 @@
 
 
 namespace sdk {
+namespace {
+struct AlternateCVarRefCacheKey {
+    std::wstring name{};
+    uint32_t known_default{};
+    uintptr_t module_base{};
+
+    auto operator<=>(const AlternateCVarRefCacheKey&) const = default;
+};
+
+struct AlternateCVarRefCacheKeyHash {
+    size_t operator()(const AlternateCVarRefCacheKey& key) const {
+        size_t hash = std::hash<std::wstring>{}(key.name);
+        hash ^= std::hash<uint32_t>{}(key.known_default) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        hash ^= std::hash<uintptr_t>{}(key.module_base) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        return hash;
+    }
+};
+
+struct ResolveCVarCacheKey {
+    uintptr_t start{};
+    std::wstring name{};
+    bool stop_at_first_mov{};
+
+    auto operator<=>(const ResolveCVarCacheKey&) const = default;
+};
+
+struct ResolveCVarCacheKeyHash {
+    size_t operator()(const ResolveCVarCacheKey& key) const {
+        size_t hash = std::hash<uintptr_t>{}(key.start);
+        hash ^= std::hash<std::wstring>{}(key.name) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        hash ^= std::hash<bool>{}(key.stop_at_first_mov) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        return hash;
+    }
+};
+
+std::mutex g_cvar_resolution_cache_mutex{};
+std::unordered_map<AlternateCVarRefCacheKey, uintptr_t, AlternateCVarRefCacheKeyHash> g_alternate_cvar_ref_cache{};
+std::unordered_map<ResolveCVarCacheKey, uintptr_t, ResolveCVarCacheKeyHash> g_resolve_cvar_cache{};
+std::recursive_mutex g_console_vfunc_state_mutex{};
+std::unordered_map<void*, bool> g_bad_console_setter_vtables{};
+std::unordered_map<void*, bool> g_failed_console_vtable_resolutions{};
+
+constexpr uint32_t MAX_REASONABLE_CONSOLE_VTABLE_INDEX = 128;
+constexpr uint32_t UE55_CONSOLE_AS_COMMAND_INDEX = 16;
+constexpr uint32_t UE55_CONSOLE_RELEASE_INDEX = 18;
+constexpr uint32_t UE55_CONSOLE_SET_INDEX = 19;
+constexpr uint32_t UE55_CONSOLE_GET_INT_INDEX = 22;
+constexpr uint32_t UE55_CONSOLE_GET_FLOAT_INDEX = 23;
+constexpr uint32_t UE56_CONSOLE_AS_COMMAND_INDEX = 16;
+constexpr uint32_t UE56_CONSOLE_RELEASE_INDEX = 20;
+constexpr uint32_t UE56_CONSOLE_SET_INDEX = 21;
+constexpr uint32_t UE56_CONSOLE_GET_INT_INDEX = 24;
+constexpr uint32_t UE56_CONSOLE_GET_FLOAT_INDEX = 25;
+constexpr uint32_t UE57_CONSOLE_RESOLVE_CONTEXT_INDEX = 21;
+constexpr uint32_t UE57_CONSOLE_SET_INDEX = 22;
+constexpr uint32_t UE57_CONSOLE_GET_INT_INDEX = 25;
+constexpr uint32_t UE57_CONSOLE_GET_FLOAT_INDEX = 26;
+constexpr size_t UE57_CONSOLE_REQUIRED_VTABLE_ENTRIES = UE57_CONSOLE_GET_FLOAT_INDEX + 1;
+
+enum class ConsoleInterfaceVersion {
+    LEGACY,
+    UE55,
+    UE56,
+    UE57_PLUS,
+};
+
+struct UE57ConsoleResolvedContext {
+    uint32_t flags{};
+    int32_t tag_comparison_index{};
+    int32_t tag_number{};
+};
+
+static_assert(offsetof(UE57ConsoleResolvedContext, tag_comparison_index) == 4);
+static_assert(sizeof(UE57ConsoleResolvedContext) == 12);
+
+bool is_reasonable_console_vtable_index(uint32_t index) {
+    return index < MAX_REASONABLE_CONSOLE_VTABLE_INDEX;
+}
+
+ConsoleInterfaceVersion get_console_interface_version() {
+    static const auto result = []() {
+        try {
+            const auto disk_version = sdk::get_file_version_info();
+            const auto str_version = utility::narrow(sdk::search_for_version(utility::get_executable()).value_or(L"0.00"));
+
+            if (str_version != "0.00") {
+                if (str_version.starts_with("5.8") || str_version.starts_with("5.7")) {
+                    return ConsoleInterfaceVersion::UE57_PLUS;
+                }
+
+                if (str_version.starts_with("5.6")) {
+                    return ConsoleInterfaceVersion::UE56;
+                }
+
+                if (str_version.starts_with("5.5")) {
+                    return ConsoleInterfaceVersion::UE55;
+                }
+
+                return ConsoleInterfaceVersion::LEGACY;
+            }
+
+            const auto major = HIWORD(disk_version.dwFileVersionMS);
+            const auto minor = LOWORD(disk_version.dwFileVersionMS);
+
+            if (major != 5) {
+                return ConsoleInterfaceVersion::LEGACY;
+            }
+
+            if (minor >= 7) {
+                return ConsoleInterfaceVersion::UE57_PLUS;
+            }
+
+            if (minor == 6) {
+                return ConsoleInterfaceVersion::UE56;
+            }
+
+            if (minor == 5) {
+                return ConsoleInterfaceVersion::UE55;
+            }
+
+            return ConsoleInterfaceVersion::LEGACY;
+        } catch (...) {
+            return ConsoleInterfaceVersion::LEGACY;
+        }
+    }();
+
+    return result;
+}
+
+bool is_valid_console_vtable_entry(void** vtable, uint32_t index) {
+    if (vtable == nullptr || !is_reasonable_console_vtable_index(index) ||
+        IsBadReadPtr(vtable, sizeof(void*) * (index + 1)) == TRUE) {
+        return false;
+    }
+
+    const auto entry = (uintptr_t)vtable[index];
+
+    if (entry == 0 || IsBadReadPtr((void*)entry, 1) == TRUE) {
+        return false;
+    }
+
+    return true;
+}
+
+bool console_vtable_entries_share_module(void** vtable, std::initializer_list<uint32_t> indices) {
+    std::optional<HMODULE> first_module{};
+
+    for (const auto index : indices) {
+        if (!is_valid_console_vtable_entry(vtable, index)) {
+            return false;
+        }
+
+        const auto entry_module = utility::get_module_within((uintptr_t)vtable[index]);
+
+        if (!entry_module) {
+            return false;
+        }
+
+        if (!first_module) {
+            first_module = *entry_module;
+        } else if (*first_module != *entry_module) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+std::optional<IConsoleObject::VtableInfo> try_locate_ue55_56_console_object_vtable(void** vtable) {
+    const auto version = get_console_interface_version();
+
+    if (version != ConsoleInterfaceVersion::UE55 && version != ConsoleInterfaceVersion::UE56) {
+        return std::nullopt;
+    }
+
+    const auto as_command_index = UE55_CONSOLE_AS_COMMAND_INDEX;
+    const auto release_index = version == ConsoleInterfaceVersion::UE56
+        ? UE56_CONSOLE_RELEASE_INDEX
+        : UE55_CONSOLE_RELEASE_INDEX;
+
+    // Console commands end immediately after Execute, so only validate the
+    // common IConsoleObject portion here. Variable-only slots are validated
+    // immediately before Get/Set calls.
+    if (!console_vtable_entries_share_module(vtable, {0, as_command_index, release_index})) {
+        return std::nullopt;
+    }
+
+    IConsoleObject::VtableInfo info{};
+    info.as_console_command_index = as_command_index;
+    info.release_index = release_index;
+    info.execute_index = release_index + 1;
+    info.set_vtable_index = version == ConsoleInterfaceVersion::UE56
+        ? UE56_CONSOLE_SET_INDEX
+        : UE55_CONSOLE_SET_INDEX;
+    info.get_int_vtable_index = version == ConsoleInterfaceVersion::UE56
+        ? UE56_CONSOLE_GET_INT_INDEX
+        : UE55_CONSOLE_GET_INT_INDEX;
+    info.get_float_vtable_index = version == ConsoleInterfaceVersion::UE56
+        ? UE56_CONSOLE_GET_FLOAT_INDEX
+        : UE55_CONSOLE_GET_FLOAT_INDEX;
+    info.uses_tagged_set_context = true;
+
+    SPDLOG_INFO(
+        "Detected UE 5.{} IConsoleObject layout: vtable={:x}, AsCommand={}, Release={}, Set={}, GetInt={}, GetFloat={}",
+        version == ConsoleInterfaceVersion::UE56 ? 6 : 5,
+        (uintptr_t)vtable,
+        info.as_console_command_index,
+        info.release_index,
+        info.set_vtable_index,
+        info.get_int_vtable_index,
+        info.get_float_vtable_index
+    );
+
+    return info;
+}
+
+std::optional<IConsoleObject::VtableInfo> try_locate_ue57_console_variable_vtable(void** vtable) {
+    if (get_console_interface_version() != ConsoleInterfaceVersion::UE57_PLUS || vtable == nullptr ||
+        IsBadReadPtr(vtable, sizeof(void*) * UE57_CONSOLE_REQUIRED_VTABLE_ENTRIES) == TRUE) {
+        return std::nullopt;
+    }
+
+    if (!console_vtable_entries_share_module(vtable, {
+            UE57_CONSOLE_RESOLVE_CONTEXT_INDEX,
+            UE57_CONSOLE_SET_INDEX,
+            UE57_CONSOLE_GET_INT_INDEX,
+            UE57_CONSOLE_GET_FLOAT_INDEX
+        })) {
+        return std::nullopt;
+    }
+
+    const auto resolve_context_fn = (uintptr_t)vtable[UE57_CONSOLE_RESOLVE_CONTEXT_INDEX];
+    const auto set_fn = (uintptr_t)vtable[UE57_CONSOLE_SET_INDEX];
+
+    // UE 5.7 changed Set() to take an FResolvedContext pointer. The concrete
+    // FConsoleVariable and FConsoleVariableRef setters both read Flags/Tag from r8.
+    const auto looks_like_ue57_resolve_context =
+        utility::scan(resolve_context_fn, 64, "48 89 6A 04").has_value() &&
+        utility::scan(resolve_context_fn, 64, "41 8B 00").has_value();
+    const auto looks_like_ue57_set =
+        utility::scan(set_fn, 64, "4D 8B 48 04").has_value() &&
+        utility::scan(set_fn, 64, "45 8B 00").has_value();
+
+    if (!looks_like_ue57_resolve_context || !looks_like_ue57_set) {
+        return std::nullopt;
+    }
+
+    IConsoleObject::VtableInfo info{};
+    info.set_vtable_index = UE57_CONSOLE_SET_INDEX;
+    info.get_int_vtable_index = UE57_CONSOLE_GET_INT_INDEX;
+    info.get_float_vtable_index = UE57_CONSOLE_GET_FLOAT_INDEX;
+    info.uses_ue57_resolved_set_context = true;
+
+    SPDLOG_INFO(
+        "Detected UE 5.7+ IConsoleVariable vtable: vtable={:x}, Set={}, GetInt={}, GetFloat={}",
+        (uintptr_t)vtable,
+        info.set_vtable_index,
+        info.get_int_vtable_index,
+        info.get_float_vtable_index
+    );
+
+    return info;
+}
+
+template <typename Fn>
+Fn get_valid_console_vfunc(IConsoleObject* object, uint32_t index, const char* function_name) {
+    if (object == nullptr || IsBadReadPtr(object, sizeof(void*)) == TRUE || !is_reasonable_console_vtable_index(index)) {
+        SPDLOG_ERROR("Refusing to call {} with invalid console vtable index {}", function_name, index);
+        return nullptr;
+    }
+
+    const auto vtable = *(void***)object;
+
+    if (vtable == nullptr || IsBadReadPtr(vtable, sizeof(void*) * (index + 1)) == TRUE) {
+        SPDLOG_ERROR("Refusing to call {} because the console vtable is unreadable", function_name);
+        return nullptr;
+    }
+
+    const auto entry = (uintptr_t)vtable[index];
+
+    if (entry == 0 || IsBadReadPtr((void*)entry, 1) == TRUE) {
+        SPDLOG_ERROR("Refusing to call {} because vtable[{}] is invalid ({:x})", function_name, index, entry);
+        return nullptr;
+    }
+
+    const auto vtable_module = utility::get_module_within((uintptr_t)vtable[0]);
+    const auto entry_module = utility::get_module_within(entry);
+
+    if (vtable_module.has_value() && entry_module.has_value() && vtable_module != entry_module) {
+        SPDLOG_ERROR("Refusing to call {} because vtable[{}] resolves to a different module", function_name, index);
+        return nullptr;
+    }
+
+    return reinterpret_cast<Fn>(entry);
+}
+
+void* get_console_vtable(IConsoleObject* object) {
+    if (object == nullptr || IsBadReadPtr(object, sizeof(void*)) == TRUE) {
+        return nullptr;
+    }
+
+    return *(void***)object;
+}
+
+bool is_bad_console_setter_vtable(void* vtable) {
+    if (vtable == nullptr) {
+        return false;
+    }
+
+    std::scoped_lock _{g_console_vfunc_state_mutex};
+
+    if (const auto it = g_bad_console_setter_vtables.find(vtable); it != g_bad_console_setter_vtables.end()) {
+        return it->second;
+    }
+
+    return false;
+}
+
+void mark_bad_console_setter_vtable(void* vtable) {
+    if (vtable == nullptr) {
+        return;
+    }
+
+    std::scoped_lock _{g_console_vfunc_state_mutex};
+    g_bad_console_setter_vtables[vtable] = true;
+}
+
+bool has_failed_console_vtable_resolution(void* vtable) {
+    if (vtable == nullptr) {
+        return false;
+    }
+
+    std::scoped_lock _{g_console_vfunc_state_mutex};
+
+    if (const auto it = g_failed_console_vtable_resolutions.find(vtable); it != g_failed_console_vtable_resolutions.end()) {
+        return it->second;
+    }
+
+    return false;
+}
+
+void clear_failed_console_vtable_resolution(void* vtable) {
+    if (vtable == nullptr) {
+        return;
+    }
+
+    std::scoped_lock _{g_console_vfunc_state_mutex};
+    g_failed_console_vtable_resolutions.erase(vtable);
+}
+
+void mark_failed_console_vtable_resolution(void* vtable) {
+    if (vtable == nullptr) {
+        return;
+    }
+
+    std::scoped_lock _{g_console_vfunc_state_mutex};
+    g_failed_console_vtable_resolutions[vtable] = true;
+}
+
+bool try_get_cached_address(
+    const auto& cache,
+    const auto& key,
+    std::optional<uintptr_t>& out
+) {
+    std::scoped_lock _{g_cvar_resolution_cache_mutex};
+
+    if (const auto it = cache.find(key); it != cache.end()) {
+        out = (it->second == 0) ? std::nullopt : std::optional<uintptr_t>{it->second};
+        return true;
+    }
+
+    return false;
+}
+
+void cache_address(
+    auto& cache,
+    const auto& key,
+    std::optional<uintptr_t> value
+) {
+    std::scoped_lock _{g_cvar_resolution_cache_mutex};
+    cache[key] = value.value_or(0);
+}
+}
+
 std::optional<uintptr_t> find_alternate_cvar_ref(std::wstring_view str, uint32_t known_default, HMODULE module) {
+    const auto cache_key = AlternateCVarRefCacheKey{std::wstring{str}, known_default, (uintptr_t)module};
+    std::optional<uintptr_t> cached_result{};
+
+    if (try_get_cached_address(g_alternate_cvar_ref_cache, cache_key, cached_result)) {
+        return cached_result;
+    }
+
     SPDLOG_INFO("Performing alternate scan for cvar \"{}\"", utility::narrow(str));
 
     const auto str_data = utility::scan_string(module, str.data());
 
     if (!str_data) {
         SPDLOG_ERROR("Failed to find string for cvar \"{}\"", utility::narrow(str.data()));
+        cache_address(g_alternate_cvar_ref_cache, cache_key, std::nullopt);
         return std::nullopt;
     }
 
@@ -62,17 +456,27 @@ std::optional<uintptr_t> find_alternate_cvar_ref(std::wstring_view str, uint32_t
 
     if (!result) {
         SPDLOG_ERROR("Failed to find alternate cvar reference for \"{}\"", utility::narrow(str.data()));
+        cache_address(g_alternate_cvar_ref_cache, cache_key, std::nullopt);
         return std::nullopt;
     }
-    
+
+    cache_address(g_alternate_cvar_ref_cache, cache_key, result);
     return result;
 }
 
 std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring_view str, bool stop_at_first_mov) {
+    const auto cache_key = ResolveCVarCacheKey{start, std::wstring{str}, stop_at_first_mov};
+    std::optional<uintptr_t> cached_result{};
+
+    if (try_get_cached_address(g_resolve_cvar_cache, cache_key, cached_result)) {
+        return cached_result;
+    }
+
     const auto cvar_creation_ref = utility::scan_mnemonic(start, 100, "CALL");
 
     if (!cvar_creation_ref) {
         SPDLOG_ERROR("Failed to find cvar creation reference for {}", utility::narrow(str.data()));
+        cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
         return std::nullopt;
     }
 
@@ -152,6 +556,7 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
                         }
 
                         SPDLOG_INFO("Found cvar for \"{}\" at {:x} (referenced at {:x})", utility::narrow(str.data()), result, emu.ctx->Registers.RegRip);
+                        cache_address(g_resolve_cvar_cache, cache_key, result);
                         return result;
                     }
                 }
@@ -164,6 +569,7 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
 
             if (!raw_cvar_ref) {
                 SPDLOG_ERROR("Failed to find raw cvar reference for {}", utility::narrow(str.data()));
+                cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
                 return std::nullopt;
             }
 
@@ -207,13 +613,16 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
 
                 if (!ND_SUCCESS(status)) {
                     SPDLOG_ERROR("Failed to decode instruction for {}", utility::narrow(str.data()));
+                    cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
                     return std::nullopt;
                 }
 
                 if (ix.Instruction == ND_INS_MOV && ix.Operands[0].Type == ND_OP_MEM && ix.Operands[1].Type == ND_OP_REG &&
                     ix.Operands[1].Info.Register.Reg == NDR_RAX) 
                 {
-                    return (uintptr_t)(ip + ix.Length + ix.Operands[0].Info.Memory.Disp);
+                    const auto result = (uintptr_t)(ip + ix.Length + ix.Operands[0].Info.Memory.Disp);
+                    cache_address(g_resolve_cvar_cache, cache_key, result);
+                    return result;
                 }
 
                 ip += ix.Length;
@@ -227,6 +636,7 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
         auto lea_rcx_ref = utility::scan_mnemonic(start, 100, "LEA");
 
         if (!lea_rcx_ref || *lea_rcx_ref >= *cvar_creation_ref) {
+            cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
             return std::nullopt;
         }
 
@@ -234,6 +644,7 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
 
         if (!decoded) {
             SPDLOG_ERROR("Failed to decode instruction for {}", utility::narrow(str.data()));
+            cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
             return std::nullopt;
         }
 
@@ -259,6 +670,7 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
 
             if (!found_alternate_lea) {
                 SPDLOG_ERROR("Failed to find lea rcx for {}", utility::narrow(str.data()));
+                cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
                 return std::nullopt;
             }
         }
@@ -267,16 +679,22 @@ std::optional<uintptr_t> resolve_cvar_from_address(uintptr_t start, std::wstring
 
         if (!cvar) {
             SPDLOG_ERROR("Failed to resolve displacement for {}", utility::narrow(str.data()));
+            cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
             return std::nullopt;
         }
 
         if (stop_at_first_mov) {
-            return *cvar + 8;
+            const auto result = *cvar + 8;
+            cache_address(g_resolve_cvar_cache, cache_key, result);
+            return result;
         } else {
-            return *cvar + 0x10;
+            const auto result = *cvar + 0x10;
+            cache_address(g_resolve_cvar_cache, cache_key, result);
+            return result;
         }
     }
 
+    cache_address(g_resolve_cvar_cache, cache_key, std::nullopt);
     return std::nullopt;
 }
 
@@ -678,294 +1096,13 @@ std::optional<ConsoleVariableDataWrapper> get_one_frame_thread_lag_cvar() {
 }
 
 namespace sdk {
-namespace {
-bool instruction_uses_memory_base(const INSTRUX& ix, uint8_t reg) {
-    for (uint32_t i = 0; i < ix.OperandsCount; ++i) {
-        const auto& op = ix.Operands[i];
-        if (op.Type == ND_OP_MEM && op.Info.Memory.HasBase && op.Info.Memory.Base == reg) {
-            return true;
-        }
-    }
+bool IConsoleVariable::Set(const wchar_t* value, uint32_t set_by_flags) {
+    const auto vtable = get_console_vtable(this);
 
-    return false;
-}
-
-std::optional<uintptr_t> resolve_first_branch_target(uintptr_t fn) {
-    if (fn == 0 || IsBadReadPtr((void*)fn, 6)) {
-        return std::nullopt;
-    }
-
-    const auto bytes = (const uint8_t*)fn;
-
-    // jmp rel32 / call rel32
-    if (bytes[0] == 0xE9 || bytes[0] == 0xE8) {
-        const auto rel = *(int32_t*)(bytes + 1);
-        return (uintptr_t)(fn + 5 + rel);
-    }
-
-    // jmp [rip+disp32] / call [rip+disp32]
-    if (bytes[0] == 0xFF && (bytes[1] == 0x25 || bytes[1] == 0x15)) {
-        const auto disp = *(int32_t*)(bytes + 2);
-        const auto ptr_addr = (uintptr_t)(fn + 6 + disp);
-
-        if (!IsBadReadPtr((void*)ptr_addr, sizeof(uintptr_t))) {
-            return *(uintptr_t*)ptr_addr;
-        }
-    }
-
-    return std::nullopt;
-}
-
-bool is_runtime_module(uintptr_t addr) {
-    const auto module = utility::get_module_within(addr);
-
-    if (!module) {
+    if (is_bad_console_setter_vtable(vtable)) {
         return false;
     }
 
-    const auto module_path = utility::get_module_path(*module);
-
-    if (!module_path) {
-        return false;
-    }
-
-    auto lowered = *module_path;
-    std::transform(lowered.begin(), lowered.end(), lowered.begin(), ::tolower);
-
-    return lowered.find("vcruntime") != std::string::npos ||
-           lowered.find("ucrtbase") != std::string::npos ||
-           lowered.find("msvcp") != std::string::npos ||
-           lowered.find("api-ms-win-crt") != std::string::npos;
-}
-
-bool is_probably_purecall_stub(uintptr_t fn) {
-    if (fn == 0 || IsBadReadPtr((void*)fn, 1)) {
-        return true;
-    }
-
-    if (const auto branch_target = resolve_first_branch_target(fn);
-        branch_target && is_runtime_module(*branch_target))
-    {
-        return true;
-    }
-
-    const auto ix = utility::decode_one((uint8_t*)fn);
-
-    if (!ix) {
-        return true;
-    }
-
-    const auto mnemonic = std::string_view{ix->Mnemonic};
-
-    // purecall / panic stubs often begin with immediate trap.
-    if (mnemonic.starts_with("INT")) {
-        return true;
-    }
-
-    return false;
-}
-
-bool is_probably_cvar_set_overload(uintptr_t fn) {
-    if (fn == 0 || IsBadReadPtr((void*)fn, 1)) {
-        return false;
-    }
-
-    if (is_probably_purecall_stub(fn)) {
-        return false;
-    }
-
-    if (!utility::get_module_within(fn)) {
-        return false;
-    }
-
-    auto ip = (uint8_t*)fn;
-    bool seen_rdx_memory_read = false;
-
-    for (uint32_t i = 0; i < 32; ++i) {
-        const auto ix = utility::decode_one(ip);
-
-        if (!ix) {
-            return false;
-        }
-
-        const auto mnemonic = std::string_view{ix->Mnemonic};
-
-        // For Set(const wchar_t*, uint32), R8 carries flags. If the callee dereferences R8
-        // as a pointer, we're almost certainly on the wrong vtable slot.
-        if (instruction_uses_memory_base(*ix, NDR_R8)) {
-            return false;
-        }
-
-        if (instruction_uses_memory_base(*ix, NDR_RDX) &&
-            (ix->MemoryAccess & ND_ACCESS_ANY_READ) != 0)
-        {
-            seen_rdx_memory_read = true;
-        }
-
-        // A write to [RDX + ...] strongly suggests an output-parameter style function.
-        // We only pass an immutable text pointer in RDX for Set, so reject this.
-        if ((ix->MemoryAccess & ND_ACCESS_ANY_WRITE) != 0 &&
-            ix->OperandsCount > 0 &&
-            ix->Operands[0].Type == ND_OP_MEM &&
-            ix->Operands[0].Info.Memory.HasBase &&
-            ix->Operands[0].Info.Memory.Base == NDR_RDX)
-        {
-            return false;
-        }
-
-        if (mnemonic.starts_with("RET")) {
-            return seen_rdx_memory_read;
-        }
-
-        if (mnemonic.starts_with("JMP")) {
-            return seen_rdx_memory_read;
-        }
-
-        ip += ix->Length;
-    }
-
-    return seen_rdx_memory_read;
-}
-
-bool is_probably_cvar_get_overload(uintptr_t fn) {
-    if (fn == 0 || IsBadReadPtr((void*)fn, 1)) {
-        return false;
-    }
-
-    if (is_probably_purecall_stub(fn)) {
-        return false;
-    }
-
-    if (!utility::get_module_within(fn)) {
-        return false;
-    }
-
-    auto ip = (uint8_t*)fn;
-    bool seen_rcx_memory_access = false;
-
-    for (uint32_t i = 0; i < 24; ++i) {
-        const auto ix = utility::decode_one(ip);
-
-        if (!ix) {
-            return false;
-        }
-
-        const auto mnemonic = std::string_view{ix->Mnemonic};
-
-        // Getter only takes 'this'; extra pointer dereferences on arg registers
-        // usually indicate we landed on another overload.
-        if (instruction_uses_memory_base(*ix, NDR_RDX) ||
-            instruction_uses_memory_base(*ix, NDR_R8) ||
-            instruction_uses_memory_base(*ix, NDR_R9))
-        {
-            return false;
-        }
-
-        if (instruction_uses_memory_base(*ix, NDR_RCX)) {
-            seen_rcx_memory_access = true;
-        }
-
-        if (mnemonic.starts_with("RET") || mnemonic.starts_with("JMP")) {
-            return seen_rcx_memory_access;
-        }
-
-        ip += ix->Length;
-    }
-
-    return seen_rcx_memory_access;
-}
-
-std::optional<uint32_t> resolve_safe_set_index(IConsoleVariable* self, uint32_t seed_index) {
-    const auto vtable = *(uintptr_t**)self;
-
-    if (vtable == nullptr) {
-        return std::nullopt;
-    }
-
-    // Prioritize nearby slots; UE branches occasionally insert extra virtuals
-    // between release/execute/set variants.
-    constexpr std::array<int32_t, 14> index_deltas{
-        0, 1, 2, 3, 4, -1, -2, 5, 6, 7, 8, 9, 10, 11
-    };
-
-    for (const auto delta : index_deltas) {
-        const int32_t candidate = (int32_t)seed_index + delta;
-
-        if (candidate < 0 || candidate > 63) {
-            continue;
-        }
-
-        const auto fn = vtable[(uint32_t)candidate];
-
-        if (is_probably_cvar_set_overload(fn)) {
-            return (uint32_t)candidate;
-        }
-    }
-
-    return std::nullopt;
-}
-
-std::optional<uint32_t> resolve_safe_get_index(IConsoleVariable* self, uint32_t seed_index) {
-    const auto vtable = *(uintptr_t**)self;
-
-    if (vtable == nullptr) {
-        return std::nullopt;
-    }
-
-    constexpr std::array<int32_t, 10> index_deltas{
-        0, 1, -1, 2, -2, 3, -3, 4, 5, 6
-    };
-
-    for (const auto delta : index_deltas) {
-        const int32_t candidate = (int32_t)seed_index + delta;
-
-        if (candidate < 0 || candidate > 63) {
-            continue;
-        }
-
-        const auto fn = vtable[(uint32_t)candidate];
-
-        if (is_probably_cvar_get_overload(fn)) {
-            return (uint32_t)candidate;
-        }
-    }
-
-    return std::nullopt;
-}
-
-using SetFnType = void(__thiscall*)(IConsoleVariable*, const wchar_t*, uint32_t);
-using GetIntFnType = int32_t(__thiscall*)(IConsoleVariable*);
-using GetFloatFnType = float(__thiscall*)(IConsoleVariable*);
-
-bool invoke_set_safely(SetFnType fn, IConsoleVariable* self, const wchar_t* value, uint32_t set_by_flags) {
-    __try {
-        fn(self, value, set_by_flags);
-        return true;
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool invoke_get_int_safely(GetIntFnType fn, IConsoleVariable* self, int32_t* out_value) {
-    __try {
-        *out_value = fn(self);
-        return true;
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool invoke_get_float_safely(GetFloatFnType fn, IConsoleVariable* self, float* out_value) {
-    __try {
-        *out_value = fn(self);
-        return true;
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-}
-
-void IConsoleVariable::Set(const wchar_t* value, uint32_t set_by_flags) {
     const auto info = locate_vtable_indices();
 
     if (!info) {
@@ -976,82 +1113,67 @@ void IConsoleVariable::Set(const wchar_t* value, uint32_t set_by_flags) {
             once = false;
         }
 
-        return;
+        mark_bad_console_setter_vtable(vtable);
+        return false;
     }
 
-    const auto vtable = *(void***)this;
+    if (info->uses_ue57_resolved_set_context) {
+        using UE57SetFn = void(__fastcall*)(IConsoleVariable*, const wchar_t*, const UE57ConsoleResolvedContext*);
+        const auto func = get_valid_console_vfunc<UE57SetFn>(this, info->set_vtable_index, "UE 5.7+ IConsoleVariable::Set");
 
-    if (vtable == nullptr) {
-        static bool once = true;
-
-        if (once) {
-            SPDLOG_ERROR("IConsoleVariable::Set called with null vtable");
-            once = false;
+        if (func == nullptr) {
+            mark_bad_console_setter_vtable(vtable);
+            return false;
         }
 
-        return;
-    }
+        const UE57ConsoleResolvedContext context{set_by_flags, 0, 0};
 
-    static std::recursive_mutex set_index_mutex{};
-    static std::unordered_map<void*, uint32_t> set_index_overrides{};
-    static std::unordered_set<void*> disabled_vtables{};
-    static std::unordered_set<void*> unresolved_vtables{};
-
-    uint32_t resolved_set_index = info->set_vtable_index;
-
-    {
-        std::scoped_lock _{set_index_mutex};
-
-        if (disabled_vtables.contains(vtable)) {
-            return;
-        }
-
-        if (const auto it = set_index_overrides.find(vtable); it != set_index_overrides.end()) {
-            resolved_set_index = it->second;
-        } else {
-            const auto resolved = resolve_safe_set_index(this, info->set_vtable_index);
-
-            if (!resolved) {
-                if (!unresolved_vtables.contains(vtable)) {
-                    unresolved_vtables.insert(vtable);
-                    SPDLOG_ERROR(
-                        "Failed to locate a safe IConsoleVariable::Set slot for vtable {:x} (seed index {})",
-                        (uintptr_t)vtable,
-                        info->set_vtable_index
-                    );
-                }
-
-                disabled_vtables.insert(vtable);
-                return;
-            }
-
-            resolved_set_index = *resolved;
-            set_index_overrides[vtable] = resolved_set_index;
-
-            if (resolved_set_index != info->set_vtable_index) {
-                SPDLOG_WARN(
-                    "Adjusted IConsoleVariable::Set vtable index from {} to {} for vtable {:x}",
-                    info->set_vtable_index,
-                    resolved_set_index,
-                    (uintptr_t)vtable
-                );
-            }
+        __try {
+            func(this, value, &context);
+            return true;
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            SPDLOG_ERROR("Structured exception while calling UE 5.7+ IConsoleVariable::Set()");
+            mark_bad_console_setter_vtable(vtable);
+            return false;
         }
     }
 
-    const auto func = (*(SetFnType**)this)[resolved_set_index];
+    if (info->uses_tagged_set_context) {
+        // UE 5.5/5.6 append an FName tag to Set(). FName is an 8-byte value in
+        // these versions, and NAME_None is represented by all-zero bits.
+        using TaggedSetFn = void(__fastcall*)(IConsoleVariable*, const wchar_t*, uint32_t, uint64_t);
+        const auto func = get_valid_console_vfunc<TaggedSetFn>(this, info->set_vtable_index, "UE 5.5/5.6 IConsoleVariable::Set");
 
-    if (!invoke_set_safely(func, this, value, set_by_flags)) {
-        std::scoped_lock _{set_index_mutex};
-        disabled_vtables.insert(vtable);
-        set_index_overrides.erase(vtable);
+        if (func == nullptr) {
+            mark_bad_console_setter_vtable(vtable);
+            return false;
+        }
 
-        SPDLOG_ERROR(
-            "SEH while calling IConsoleVariable::Set (vtable {:x}, index {}, flags {:x}); disabling this vtable",
-            (uintptr_t)vtable,
-            resolved_set_index,
-            set_by_flags
-        );
+        __try {
+            func(this, value, set_by_flags, 0);
+            return true;
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            SPDLOG_ERROR("Structured exception while calling UE 5.5/5.6 IConsoleVariable::Set()");
+            mark_bad_console_setter_vtable(vtable);
+            return false;
+        }
+    }
+
+    using SetFn = void(__thiscall*)(IConsoleVariable*, const wchar_t*, uint32_t);
+    const auto func = get_valid_console_vfunc<SetFn>(this, info->set_vtable_index, "IConsoleVariable::Set");
+
+    if (func == nullptr) {
+        mark_bad_console_setter_vtable(vtable);
+        return false;
+    }
+
+    __try {
+        func(this, value, set_by_flags);
+        return true;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        SPDLOG_ERROR("Structured exception while calling IConsoleVariable::Set()");
+        mark_bad_console_setter_vtable(vtable);
+        return false;
     }
 }
 
@@ -1069,78 +1191,19 @@ int32_t IConsoleVariable::GetInt() {
         return 0;
     }
 
-    const auto vtable = *(void***)this;
+    using GetIntFn = int32_t(__thiscall*)(IConsoleVariable*);
+    const auto func = get_valid_console_vfunc<GetIntFn>(this, info->get_int_vtable_index, "IConsoleVariable::GetInt");
 
-    if (vtable == nullptr) {
+    if (func == nullptr) {
         return 0;
     }
 
-    static std::recursive_mutex get_int_index_mutex{};
-    static std::unordered_map<void*, uint32_t> get_int_index_overrides{};
-    static std::unordered_set<void*> get_int_disabled_vtables{};
-    static std::unordered_set<void*> get_int_unresolved_vtables{};
-
-    uint32_t resolved_get_int_index = info->get_int_vtable_index;
-
-    {
-        std::scoped_lock _{get_int_index_mutex};
-
-        if (get_int_disabled_vtables.contains(vtable)) {
-            return 0;
-        }
-
-        if (const auto it = get_int_index_overrides.find(vtable); it != get_int_index_overrides.end()) {
-            resolved_get_int_index = it->second;
-        } else {
-            const auto resolved = resolve_safe_get_index(this, info->get_int_vtable_index);
-
-            if (!resolved) {
-                if (!get_int_unresolved_vtables.contains(vtable)) {
-                    get_int_unresolved_vtables.insert(vtable);
-                    SPDLOG_ERROR(
-                        "Failed to locate a safe IConsoleVariable::GetInt slot for vtable {:x} (seed index {})",
-                        (uintptr_t)vtable,
-                        info->get_int_vtable_index
-                    );
-                }
-
-                get_int_disabled_vtables.insert(vtable);
-                return 0;
-            }
-
-            resolved_get_int_index = *resolved;
-            get_int_index_overrides[vtable] = resolved_get_int_index;
-
-            if (resolved_get_int_index != info->get_int_vtable_index) {
-                SPDLOG_WARN(
-                    "Adjusted IConsoleVariable::GetInt vtable index from {} to {} for vtable {:x}",
-                    info->get_int_vtable_index,
-                    resolved_get_int_index,
-                    (uintptr_t)vtable
-                );
-            }
-        }
-    }
-
-    const auto func = (*(GetIntFnType**)this)[resolved_get_int_index];
-    int32_t out_value{};
-
-    if (!invoke_get_int_safely(func, this, &out_value)) {
-        std::scoped_lock _{get_int_index_mutex};
-        get_int_disabled_vtables.insert(vtable);
-        get_int_index_overrides.erase(vtable);
-
-        static bool once = true;
-
-        if (once) {
-            SPDLOG_ERROR("SEH while calling IConsoleVariable::GetInt");
-            once = false;
-        }
-
+    __try {
+        return func(this);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        SPDLOG_ERROR("Structured exception while calling IConsoleVariable::GetInt()");
         return 0;
     }
-
-    return out_value;
 }
 
 float IConsoleVariable::GetFloat() {
@@ -1157,78 +1220,19 @@ float IConsoleVariable::GetFloat() {
         return 0.0f;
     }
 
-    const auto vtable = *(void***)this;
+    using GetFloatFn = float(__thiscall*)(IConsoleVariable*);
+    const auto func = get_valid_console_vfunc<GetFloatFn>(this, info->get_float_vtable_index, "IConsoleVariable::GetFloat");
 
-    if (vtable == nullptr) {
+    if (func == nullptr) {
         return 0.0f;
     }
 
-    static std::recursive_mutex get_float_index_mutex{};
-    static std::unordered_map<void*, uint32_t> get_float_index_overrides{};
-    static std::unordered_set<void*> get_float_disabled_vtables{};
-    static std::unordered_set<void*> get_float_unresolved_vtables{};
-
-    uint32_t resolved_get_float_index = info->get_float_vtable_index;
-
-    {
-        std::scoped_lock _{get_float_index_mutex};
-
-        if (get_float_disabled_vtables.contains(vtable)) {
-            return 0.0f;
-        }
-
-        if (const auto it = get_float_index_overrides.find(vtable); it != get_float_index_overrides.end()) {
-            resolved_get_float_index = it->second;
-        } else {
-            const auto resolved = resolve_safe_get_index(this, info->get_float_vtable_index);
-
-            if (!resolved) {
-                if (!get_float_unresolved_vtables.contains(vtable)) {
-                    get_float_unresolved_vtables.insert(vtable);
-                    SPDLOG_ERROR(
-                        "Failed to locate a safe IConsoleVariable::GetFloat slot for vtable {:x} (seed index {})",
-                        (uintptr_t)vtable,
-                        info->get_float_vtable_index
-                    );
-                }
-
-                get_float_disabled_vtables.insert(vtable);
-                return 0.0f;
-            }
-
-            resolved_get_float_index = *resolved;
-            get_float_index_overrides[vtable] = resolved_get_float_index;
-
-            if (resolved_get_float_index != info->get_float_vtable_index) {
-                SPDLOG_WARN(
-                    "Adjusted IConsoleVariable::GetFloat vtable index from {} to {} for vtable {:x}",
-                    info->get_float_vtable_index,
-                    resolved_get_float_index,
-                    (uintptr_t)vtable
-                );
-            }
-        }
-    }
-
-    const auto func = (*(GetFloatFnType**)this)[resolved_get_float_index];
-    float out_value{};
-
-    if (!invoke_get_float_safely(func, this, &out_value)) {
-        std::scoped_lock _{get_float_index_mutex};
-        get_float_disabled_vtables.insert(vtable);
-        get_float_index_overrides.erase(vtable);
-
-        static bool once = true;
-
-        if (once) {
-            SPDLOG_ERROR("SEH while calling IConsoleVariable::GetFloat");
-            once = false;
-        }
-
+    __try {
+        return func(this);
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        SPDLOG_ERROR("Structured exception while calling IConsoleVariable::GetFloat()");
         return 0.0f;
     }
-
-    return out_value;
 }
 
 struct FakeOutputDevice {
@@ -1319,7 +1323,38 @@ std::optional<IConsoleObject::VtableInfo> IConsoleObject::locate_vtable_indices(
     const auto vtable = *(uintptr_t**)this;
 
     if (s_vtable_infos.contains(vtable)) {
-        return s_vtable_infos[vtable];
+        const auto info = s_vtable_infos[vtable];
+        const auto info_is_sane =
+            is_reasonable_console_vtable_index(info.as_console_command_index) &&
+            is_reasonable_console_vtable_index(info.release_index) &&
+            is_reasonable_console_vtable_index(info.execute_index) &&
+            is_reasonable_console_vtable_index(info.set_vtable_index) &&
+            is_reasonable_console_vtable_index(info.get_int_vtable_index) &&
+            is_reasonable_console_vtable_index(info.get_float_vtable_index);
+
+        if (info_is_sane) {
+            clear_failed_console_vtable_resolution((void*)vtable);
+            return info;
+        }
+
+        SPDLOG_WARN("Discarding invalid cached IConsoleObject vtable info for {:x}", (uintptr_t)vtable);
+        s_vtable_infos.erase(vtable);
+    }
+
+    if (const auto ue57_info = try_locate_ue57_console_variable_vtable((void**)vtable)) {
+        s_vtable_infos[vtable] = *ue57_info;
+        clear_failed_console_vtable_resolution((void*)vtable);
+        return *ue57_info;
+    }
+
+    if (const auto ue55_56_info = try_locate_ue55_56_console_object_vtable((void**)vtable)) {
+        s_vtable_infos[vtable] = *ue55_56_info;
+        clear_failed_console_vtable_resolution((void*)vtable);
+        return *ue55_56_info;
+    }
+
+    if (has_failed_console_vtable_resolution((void*)vtable)) {
+        return std::nullopt;
     }
 
     // Search the vtable for the last function that returns nullptr (AsConsoleCommand)
@@ -1495,11 +1530,13 @@ std::optional<IConsoleObject::VtableInfo> IConsoleObject::locate_vtable_indices(
             SPDLOG_INFO("IConsoleVariable::GetInt vtable index: {}", vtable_info.get_int_vtable_index);
             SPDLOG_INFO("IConsoleVariable::GetFloat vtable index: {}", vtable_info.get_float_vtable_index);
 
+            clear_failed_console_vtable_resolution((void*)vtable);
             return vtable_info;
         }
     }
 
     SPDLOG_ERROR("Failed to locate IConsoleVariable::Set vtable index!");
+    mark_failed_console_vtable_resolution((void*)vtable);
 
     // TODO: verify that the destructor
     // hasnt been randomly inserted at the end
