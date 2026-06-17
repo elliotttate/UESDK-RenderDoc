@@ -1,4 +1,5 @@
 #include <array>
+#include <unordered_map>
 #include <Windows.h>
 #include <spdlog/spdlog.h>
 
@@ -19,6 +20,22 @@ bool already_updated{false};
 
 bool all_indices_found() {
     return debug_canvas_index.has_value() && viewport_size_xy_index.has_value();
+}
+
+std::optional<ND_UINT64> read_gpr(const SHEMU_CONTEXT* ctx, ND_UINT32 reg) {
+    if (ctx == nullptr || reg >= 32) {
+        return std::nullopt;
+    }
+
+    // bdshemu lays out the GPR fields in the same order used by bddisasm's
+    // register ids. Other SDK scanners already rely on this mapping.
+    return ((const ND_UINT64*)&ctx->Registers.RegRax)[reg];
+}
+
+bool is_sane_vtable_offset(ND_SIZET offset, size_t vtable_slots) {
+    return offset >= 0 &&
+        (offset % sizeof(void*)) == 0 &&
+        (size_t)(offset / sizeof(void*)) < vtable_slots;
 }
 
 // Not a lambda because it makes the try catch block cleaner, less indentation
@@ -66,9 +83,29 @@ void update() try {
     ctx.ctx->Registers.RegR9 = (ND_UINT64)fake_r9.data();
     ctx.ctx->MemThreshold = 100;
 
-    // Emulate until we find something that looks like a call [reg+disp]
-    // but also double check that the This pointer (RCX) is equal to our initialized fake_rdx (which is the FViewport* pointer)
-    // TODO: Maybe we could handle stuff that calls registers directly if there's some math on it beforehand like add rdx, 0x10
+    // Emulate until we find the FViewport vfunc calls. Most UE builds emit
+    // call [vtable+disp], but some optimized UE4.25Plus builds load the vfunc
+    // into a register first and then call reg. Track only that specific
+    // "load from our fake vtable, then call the loaded register" shape.
+    std::unordered_map<ND_UINT32, size_t> pending_vtable_call_indices{};
+
+    auto accept_index = [](size_t index) -> utility::ExhaustionResult {
+        // First one is always GetDebugCanvas.
+        // Second one is always GetViewportSizeXY.
+        if (!debug_canvas_index) {
+            debug_canvas_index = index;
+            SPDLOG_INFO("[FViewport] Found GetDebugCanvas index: {} (offset {:x})", *debug_canvas_index, *debug_canvas_index * sizeof(void*));
+        } else if (!viewport_size_xy_index) {
+            viewport_size_xy_index = index;
+            SPDLOG_INFO("[FViewport] Found GetViewportSizeXY index: {} (offset {:x})", *viewport_size_xy_index, *viewport_size_xy_index * sizeof(void*));
+        } else {
+            SPDLOG_INFO("[FViewport] Found all indices");
+            return utility::ExhaustionResult::BREAK;
+        }
+
+        return utility::ExhaustionResult::CONTINUE;
+    };
+
     utility::emulate(*module_within, *viewport_draw_fn, 100, ctx, [&](const utility::ShemuContextExtended& ctx) -> utility::ExhaustionResult {
         SPDLOG_INFO("Emulating instruction: {:x}", ctx.ctx->ctx->Registers.RegRip);
 
@@ -79,6 +116,31 @@ void update() try {
         if (ctx.next.writes_to_memory) {
             // just do not care
             return utility::ExhaustionResult::STEP_OVER;
+        }
+
+        if (ctx.next.ix.OperandsCount > 0 && ctx.next.ix.Operands[0].Type == ND_OPERAND_TYPE::ND_OP_REG) {
+            pending_vtable_call_indices.erase(ctx.next.ix.Operands[0].Info.Register.Reg);
+        }
+
+        if (std::string_view{ctx.next.ix.Mnemonic}.starts_with("MOV") && ctx.next.ix.OperandsCount >= 2) {
+            const auto& dst = ctx.next.ix.Operands[0];
+            const auto& src = ctx.next.ix.Operands[1];
+
+            if (dst.Type == ND_OPERAND_TYPE::ND_OP_REG &&
+                src.Type == ND_OPERAND_TYPE::ND_OP_MEM &&
+                src.Info.Memory.HasBase &&
+                src.Info.Memory.HasDisp &&
+                is_sane_vtable_offset(src.Info.Memory.Disp, fake_vtable.size()))
+            {
+                const auto base_value = read_gpr(ctx.ctx->ctx.get(), src.Info.Memory.Base);
+
+                if (base_value && *base_value == (ND_UINT64)fake_vtable.data()) {
+                    const auto index = (size_t)(src.Info.Memory.Disp / sizeof(void*));
+                    pending_vtable_call_indices[dst.Info.Register.Reg] = index;
+                    SPDLOG_INFO("[FViewport] Tracked register-loaded FViewport vfunc candidate: reg {} index {} (offset {:x})",
+                        (uint32_t)dst.Info.Register.Reg, index, index * sizeof(void*));
+                }
+            }
         }
 
         if (ctx.ctx->ctx->Registers.RegRcx == (uintptr_t)fake_rdx.data()) {
@@ -97,26 +159,40 @@ void update() try {
                 return utility::ExhaustionResult::STEP_OVER;
             }
 
+            if (ctx.ctx->ctx->Registers.RegRcx == (ND_UINT64)fake_rdx.data() &&
+                ctx.next.ix.OperandsCount > 0 &&
+                ctx.next.ix.Operands[0].Type == ND_OPERAND_TYPE::ND_OP_REG)
+            {
+                const auto reg = ctx.next.ix.Operands[0].Info.Register.Reg;
+                const auto pending_index = pending_vtable_call_indices.find(reg);
+
+                if (pending_index != pending_vtable_call_indices.end()) {
+                    const auto result = accept_index(pending_index->second);
+                    pending_vtable_call_indices.erase(pending_index);
+
+                    // Null out RCX so we do not accidentally find something
+                    // else on the next iteration. Calls are allowed to trample
+                    // RCX, so this mirrors the existing call handling.
+                    ctx.ctx->ctx->Registers.RegRcx = 0;
+                    return result == utility::ExhaustionResult::BREAK ? result : utility::ExhaustionResult::STEP_OVER;
+                }
+            }
+
             // Check if any opcode is a register
             for (auto i = 0; i < ctx.next.ix.OperandsCount; ++i) {
                 const auto& op = ctx.next.ix.Operands[i];
 
-                if (op.Type == ND_OPERAND_TYPE::ND_OP_MEM && op.Info.Memory.HasBase && op.Info.Memory.HasDisp) {
+                if (op.Type == ND_OPERAND_TYPE::ND_OP_MEM &&
+                    op.Info.Memory.HasBase &&
+                    op.Info.Memory.HasDisp &&
+                    is_sane_vtable_offset(op.Info.Memory.Disp, fake_vtable.size()))
+                {
                     if (ctx.ctx->ctx->Registers.RegRcx == (ND_UINT64)fake_rdx.data()) {
                         const auto offset = op.Info.Memory.Disp;
                         const auto index = offset / sizeof(void*);
 
-                        // First one is always GetDebugCanvas
-                        // Second one is always GetViewportSizeXY
-                        if (!debug_canvas_index) {
-                            debug_canvas_index = index;   
-                            SPDLOG_INFO("[FViewport] Found GetDebugCanvas index: {} (offset {:x})", *debug_canvas_index, *debug_canvas_index * sizeof(void*));
-                        } else if (!viewport_size_xy_index) {
-                            viewport_size_xy_index = index;
-                            SPDLOG_INFO("[FViewport] Found GetViewportSizeXY index: {} (offset {:x})", *viewport_size_xy_index, *viewport_size_xy_index * sizeof(void*));
-                        } else {
-                            SPDLOG_INFO("[FViewport] Found all indices");
-                            return utility::ExhaustionResult::BREAK;
+                        if (const auto result = accept_index((size_t)index); result == utility::ExhaustionResult::BREAK) {
+                            return result;
                         }
                     }
                 }
