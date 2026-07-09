@@ -35,10 +35,11 @@ void* FRHITexture::get_native_resource() const {
         }
 
         auto is_vtable_d3d = [](std::string_view module_path_lower) {
-            return module_path_lower.ends_with("d3d11.dll") || 
-            module_path_lower.ends_with("d3d12.dll") || 
+            return module_path_lower.ends_with("d3d11.dll") ||
+            module_path_lower.ends_with("d3d12.dll") ||
             module_path_lower.ends_with("d3d12core.dll") ||
             module_path_lower.ends_with("dxgi.dll") ||
+            module_path_lower.ends_with("renderdoc.dll") ||
             module_path_lower.ends_with("d3d12sdklayers.dll") ||
             module_path_lower.ends_with("d3d11_1sdklayers.dll") ||
             module_path_lower.ends_with("d3d11_2sdklayers.dll") ||
